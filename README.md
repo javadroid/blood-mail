@@ -1,16 +1,20 @@
 # blood-mail
 
-> **Built for [Flecks](https://github.com/javadroid/flecks)** — a featherlight native Blood email client — to replace Node.js completely with pure Blood. Released as an independent, reusable package for building email apps, bots, or services in Blood.
+> **Built for [Flecks](https://github.com/javadroid/flecks)** — pure-Blood **IMAP4rev1**, **SMTPS**, **MIME**, **connection pooling (`ImapPool`)**, **flat-file caching**, and **44.1 kHz WAV chime synthesis**. Zero Node.js, zero npm, zero SQLite.
 
-A high-performance, pure-**Blood** email library providing **IMAP4rev1**, **SMTPS**, **MIME parsing/building**, **thread-safe connection pooling (`ImapPool`)**, **concurrent folder & multi-account sync**, **single-RTT batched body prefetching**, **flat-file JSON caching**, **44.1 kHz WAV chime synthesis**, and a **background mail watcher**.
-
-**Zero Node.js. Zero npm packages. Zero SQLite/LiteDB.**
-
-Built on top of **[blood-tls](https://github.com/javadroid/blood-tls)** (pure-Blood TLS 1.3 with automatic Windows Schannel TLS 1.2 / 1.3 fallback).
+Built on **[blood-tls](https://github.com/javadroid/blood-tls)** (pure-Blood TLS 1.3 with automatic Windows Schannel fallback).
 
 ---
 
-## Features
+## Promo Video
+
+[![Watch blood-mail promo video](promo/poster.png)](promo/blood-mail-ad.mp4)
+
+> **[Watch `promo/blood-mail-ad.mp4`](promo/blood-mail-ad.mp4)** — pure-Blood email engine showcase.
+
+---
+
+## Highlights
 
 - **Thread-Safe Connection Pooling (`pool.blood`)** — `ImapPool` shares a single preloaded `blood_tls.TlsConnector`, stores authenticated `ImapClient` sessions inside a zero-heap `std.sync.Mutex`, validates idle connections with `NOOP` outside the lock, and closes unhealthy/expired connections cleanly.
 - **Concurrent Sync & Batched Prefetch (`service.blood`)**
