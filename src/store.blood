@@ -1,0 +1,322 @@
+/// Flat-file JSON credential/cache store and pure-Blood 44.1 kHz RIFF WAV chime synthesizer.
+namespace blood_mail
+
+pub const MAX_CACHED_BODIES: u64 = 120u64
+
+pub fn cache_dir(app_dir: str) -> str {
+    if app_dir == "." { ".cache" } else { "${app_dir}\\.cache" }
+}
+
+pub fn bodies_dir(app_dir: str) -> str {
+    "${cache_dir(app_dir)}\\bodies"
+}
+
+pub fn sounds_dir(app_dir: str) -> str {
+    "${cache_dir(app_dir)}\\sounds"
+}
+
+pub fn headers_cache_path(app_dir: str, email: str) -> str {
+    "${cache_dir(app_dir)}\\headers_${account_slug(email)}.json"
+}
+
+pub fn body_cache_path(app_dir: str, email: str, folder: str, uid: u64) -> str {
+    "${bodies_dir(app_dir)}\\${account_slug(email)}_${folder_slug(folder)}_${uid}.json"
+}
+
+pub fn drafts_cache_path(app_dir: str, email: str) -> str {
+    "${cache_dir(app_dir)}\\drafts_${account_slug(email)}.json"
+}
+
+priv fn clone_account(a: AccountConfig) -> AccountConfig {
+    AccountConfig {
+        host: a.host.clone(),
+        imap_port: a.imap_port,
+        smtp_port: a.smtp_port,
+        username: a.username.clone(),
+        password: a.password.clone(),
+        name: a.name.clone(),
+    }
+}
+
+pub fn write_atomic_json(app_dir: str, target_path: str, json: str) -> bool needs { std.sys.Fs } {
+    let cd: str = cache_dir(app_dir)
+    if (try std.sys.Fs.make_dir_all(cd)) is .Err(_) {
+        return false
+    }
+    let raw: Vec<u8> = std.bytes.of_str(json)
+    if (try std.sys.Fs.write_atomic(target_path, raw.view_of())) is .Ok(_) {
+        return true
+    }
+    (try std.sys.write_text(target_path, json)) is .Ok(_)
+}
+
+pub fn load_env_account(app_dir: str) -> Option<AccountConfig> needs { std.sys.Fs } {
+    let p: str = if app_dir == "." { ".env" } else { "${app_dir}\\.env" }
+    if !(std.sys.Fs.exists(p) ?? false) { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let raw: str = match raw_opt { .Some(t) => t, .None => return .None }
+    let host: str = ""
+    let user: str = ""
+    let pass: str = ""
+    let imap_p: u16 = 993u16
+    let smtp_p: u16 = 465u16
+    let lines: Vec<str> = raw.lines()
+    for i in 0..lines.len() {
+        let ln: str = lines[i].trim().clone()
+        if ln.len() == 0u64 || ln.starts_with("#") { continue }
+        if ln.starts_with("EMAIL_HOST=") { host = ln[11..ln.len()].trim().replace("\"", "") }
+        else if ln.starts_with("EMAIL_USERNAME=") { user = ln[15..ln.len()].trim().replace("\"", "") }
+        else if ln.starts_with("EMAIL_PASSWORD=") { pass = ln[15..ln.len()].trim().replace("\"", "") }
+        else if ln.starts_with("EMAIL_IMAP_PORT=") {
+            let v: u64 = std.num.parse_u64(ln[16..ln.len()].trim()) catch { std.Malformed { .. } => 993u64, std.Overflow { .. } => 993u64 }
+            if v > 0u64 && v <= 65535u64 { imap_p = v.to_u16() }
+        } else if ln.starts_with("EMAIL_SMTP_PORT=") {
+            let v: u64 = std.num.parse_u64(ln[16..ln.len()].trim()) catch { std.Malformed { .. } => 465u64, std.Overflow { .. } => 465u64 }
+            if v > 0u64 && v <= 65535u64 { smtp_p = v.to_u16() }
+        }
+    }
+    if host.len() > 0u64 && user.len() > 0u64 && pass.len() > 0u64 {
+        let (nm, _) = parse_from_header(user, user)
+        .Some(AccountConfig { host, imap_port: imap_p, smtp_port: smtp_p, username: user, password: pass, name: nm })
+    } else {
+        .None
+    }
+}
+
+pub fn load_saved_accounts(app_dir: str) -> Vec<SavedAccountRecord> needs { std.sys.Fs } {
+    let p: str = "${cache_dir(app_dir)}\\accounts.json"
+    if !(std.sys.Fs.exists(p) ?? false) { return [] }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let raw: str = match raw_opt { .Some(t) => t, .None => return [] }
+    match (try std.json.decode<Vec<SavedAccountRecord>>(raw)) {
+        .Ok(list) => list,
+        .Err(_) => [],
+    }
+}
+
+pub fn save_saved_accounts(app_dir: str, list: Vec<SavedAccountRecord>) needs { std.sys.Fs } {
+    let p: str = "${cache_dir(app_dir)}\\accounts.json"
+    let _ = write_atomic_json(app_dir, p, std.json.encode(list))
+}
+
+pub fn load_hidden_accounts(app_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let p: str = "${cache_dir(app_dir)}\\hidden_accounts.json"
+    if !(std.sys.Fs.exists(p) ?? false) { return [] }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let raw: str = match raw_opt { .Some(t) => t, .None => return [] }
+    match (try std.json.decode<Vec<str>>(raw)) {
+        .Ok(list) => list,
+        .Err(_) => [],
+    }
+}
+
+pub fn save_hidden_accounts(app_dir: str, list: Vec<str>) needs { std.sys.Fs } {
+    let p: str = "${cache_dir(app_dir)}\\hidden_accounts.json"
+    let _ = write_atomic_json(app_dir, p, std.json.encode(list))
+}
+
+pub fn list_active_accounts(app_dir: str) -> Vec<AccountConfig> needs { std.sys.Fs } {
+    let hidden: Vec<str> = load_hidden_accounts(app_dir)
+    let out: Vec<AccountConfig> = []
+
+    if load_env_account(app_dir) is .Some(env_a) {
+        let u_lo: str = std.text.lower(env_a.username)
+        let is_hid: bool = for i in 0..hidden.len() {
+            if std.text.lower(hidden[i]) == u_lo { break true }
+        } else { false }
+        if !is_hid {
+            out.push(env_a)
+        }
+    }
+
+    let saved: Vec<SavedAccountRecord> = load_saved_accounts(app_dir)
+    for i in 0..saved.len() {
+        let a = saved[i]
+        if a.host.len() == 0u64 || a.username.len() == 0u64 || a.password.len() == 0u64 {
+            continue
+        }
+        let u_lo: str = std.text.lower(a.username)
+        let dup: bool = for j in 0..out.len() {
+            if std.text.lower(out[j].username) == u_lo { break true }
+        } else { false }
+        if !dup {
+            let ip: u16 = if a.imap_port > 0u64 && a.imap_port <= 65535u64 { a.imap_port.to_u16() } else { 993u16 }
+            let sp: u16 = if a.smtp_port > 0u64 && a.smtp_port <= 65535u64 { a.smtp_port.to_u16() } else { 465u16 }
+            let nm: str = if a.name.len() > 0u64 { a.name.clone() } else { a.username.clone() }
+            out.push(AccountConfig { host: a.host.clone(), imap_port: ip, smtp_port: sp, username: a.username.clone(), password: a.password.clone(), name: nm })
+        }
+    }
+    out
+}
+
+pub fn resolve_account(app_dir: str, requested_email: str) -> Option<AccountConfig> needs { std.sys.Fs } {
+    let all: Vec<AccountConfig> = list_active_accounts(app_dir)
+    if all.len() == 0u64 { return .None }
+    if requested_email.trim().len() > 0u64 {
+        let req_lo: str = std.text.lower(requested_email.trim().clone())
+        for i in 0..all.len() {
+            if std.text.lower(all[i].username) == req_lo {
+                return .Some(clone_account(all[i]))
+            }
+        }
+    }
+    .Some(clone_account(all[0]))
+}
+
+pub fn load_cached_sync(app_dir: str, email: str) -> Option<SyncResponse> needs { std.sys.Fs } {
+    let p: str = headers_cache_path(app_dir, email)
+    if !(std.sys.Fs.exists(p) ?? false) { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let raw: str = match raw_opt { .Some(t) => t, .None => return .None }
+    match (try std.json.decode<SyncResponse>(raw)) {
+        .Ok(r) => if r.ok { .Some(r) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+pub fn load_cached_body(app_dir: str, email: str, folder: str, uid: u64) -> Option<BodyResponse> needs { std.sys.Fs } {
+    let p: str = body_cache_path(app_dir, email, folder, uid)
+    if !(std.sys.Fs.exists(p) ?? false) { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let raw: str = match raw_opt { .Some(t) => t, .None => return .None }
+    match (try std.json.decode<BodyResponse>(raw)) {
+        .Ok(r) => if r.ok { .Some(r) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+pub fn save_cached_body(app_dir: str, res: BodyResponse) needs { std.sys.Fs } {
+    let bd: str = bodies_dir(app_dir)
+    if (try std.sys.Fs.make_dir_all(bd)) is .Err(_) { return }
+    let p: str = body_cache_path(app_dir, res.account_email, res.folder, res.uid)
+    let _ = write_atomic_json(app_dir, p, std.json.encode(res))
+    prune_body_cache(app_dir)
+}
+
+pub fn prune_body_cache(app_dir: str) needs { std.sys.Fs } {
+    let bd: str = bodies_dir(app_dir)
+    let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(bd)) { .Ok(e) => e, .Err(_) => return }
+    if entries.len() <= MAX_CACHED_BODIES { return }
+    let drop_n: u64 = entries.len() - MAX_CACHED_BODIES
+    for i in 0..drop_n {
+        let p: str = "${bd}\\${entries[i].name}"
+        if (try std.sys.Fs.remove(p)) is .Err(_) {
+            continue
+        }
+    }
+}
+
+pub fn load_notify_prefs(app_dir: str) -> NotifyPrefs needs { std.sys.Fs } {
+    let p: str = "${cache_dir(app_dir)}\\settings.json"
+    if !(std.sys.Fs.exists(p) ?? false) { return NotifyPrefs {} }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let raw: str = match raw_opt { .Some(t) => t, .None => return NotifyPrefs {} }
+    match (try std.json.decode<NotifyPrefs>(raw)) {
+        .Ok(pr) => pr,
+        .Err(_) => NotifyPrefs {},
+    }
+}
+
+pub fn save_notify_prefs(app_dir: str, prefs: NotifyPrefs) needs { std.sys.Fs } {
+    let p: str = "${cache_dir(app_dir)}\\settings.json"
+    let _ = write_atomic_json(app_dir, p, std.json.encode(prefs))
+}
+
+@derive(Copy)
+pub struct WavNote {
+    pub freq: f32
+    pub dur: f32
+    pub vol: f32
+    pub decay: f32
+    pub harm: bool
+}
+
+priv fn sound_notes(sound_id: str) -> Vec<WavNote> {
+    let lo: str = std.text.lower(sound_id)
+    let out: Vec<WavNote> = []
+    if lo == "drop" {
+        out.push(WavNote { freq: 440.0, dur: 0.11, vol: 0.84, decay: 7.5, harm: true })
+        out.push(WavNote { freq: 880.0, dur: 0.28, vol: 0.88, decay: 5.5, harm: true })
+    } else if lo == "pulse" {
+        out.push(WavNote { freq: 587.33, dur: 0.14, vol: 0.82, decay: 6.5, harm: true })
+        out.push(WavNote { freq: 0.0, dur: 0.06, vol: 0.0, decay: 1.0, harm: false })
+        out.push(WavNote { freq: 587.33, dur: 0.24, vol: 0.86, decay: 5.5, harm: true })
+    } else if lo == "chime" {
+        out.push(WavNote { freq: 523.25, dur: 0.14, vol: 0.80, decay: 5.0, harm: true })
+        out.push(WavNote { freq: 659.25, dur: 0.14, vol: 0.82, decay: 5.0, harm: true })
+        out.push(WavNote { freq: 783.99, dur: 0.27, vol: 0.85, decay: 4.0, harm: true })
+    } else if lo == "minimal" {
+        out.push(WavNote { freq: 987.77, dur: 0.22, vol: 0.78, decay: 9.0, harm: true })
+    } else {
+        out.push(WavNote { freq: 698.46, dur: 0.16, vol: 0.82, decay: 5.5, harm: true })
+        out.push(WavNote { freq: 1046.5, dur: 0.34, vol: 0.86, decay: 4.0, harm: true })
+    }
+    out
+}
+
+/// Synthesizes a 44.1 kHz 16-bit mono RIFF WAV chime purely in Blood (zero Node.js!).
+pub fn build_wav_bytes(sound_id: str) -> Vec<u8> {
+    let sample_rate: u32 = 44_100u32
+    let sr_f: f32 = 44_100.0
+    let notes: Vec<WavNote> = sound_notes(sound_id)
+    let total_samples: u64 = 0u64
+    for i in 0..notes.len() {
+        total_samples += (notes[i].dur * sr_f).to_u64()
+    }
+    let data_bytes: u32 = (total_samples * 2u64).to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44u64 + total_samples * 2u64)
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * 2u32)
+    out.push_u16_le(2u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+
+    let two_pi: f32 = std.f32.TAU
+    for ni in 0..notes.len() {
+        let note: WavNote = notes[ni]
+        let count: u64 = (note.dur * sr_f).to_u64()
+        for si in 0..count {
+            let s: f32 = 0.0
+            if note.freq > 0.0 {
+                let t: f32 = si.to_f32() / sr_f
+                let att_raw: f32 = si.to_f32() / (sr_f * 0.006)
+                let attack: f32 = if att_raw < 1.0 { att_raw } else { 1.0 }
+                let decay: f32 = std.f32.exp(-t * note.decay)
+                let base: f32 = std.f32.sin(two_pi * note.freq * t)
+                let wave: f32 = if note.harm {
+                    (base + 0.38 * std.f32.sin(two_pi * note.freq * 2.0 * t) + 0.16 * std.f32.sin(two_pi * note.freq * 3.0 * t)) / 1.54
+                } else { base }
+                s = wave * note.vol * attack * decay
+            }
+            let clamped: f32 = if s > 1.0 { 1.0 } else if s < -1.0 { -1.0 } else { s }
+            let pcm: i32 = (clamped * 32_767.0).to_i32()
+            out.push_u16_le((pcm & 65_535i32).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Ensures `.cache/sounds/<id>_v2.wav` exists and returns its path.
+pub fn ensure_sound_wav(app_dir: str, sound_id: str) -> str needs { std.sys.Fs } {
+    let sd: str = sounds_dir(app_dir)
+    if (try std.sys.Fs.make_dir_all(sd)) is .Err(_) {
+        return ""
+    }
+    let id: str = account_slug(if sound_id.len() > 0u64 { sound_id } else { "crystal" })
+    let p: str = "${sd}\\${id}_v2.wav"
+    if !(std.sys.Fs.exists(p) ?? false) {
+        let wav: Vec<u8> = build_wav_bytes(id)
+        if (try std.sys.Fs.write(p, wav)) is .Err(_) {
+            return ""
+        }
+    }
+    p
+}

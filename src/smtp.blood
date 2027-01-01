@@ -1,0 +1,232 @@
+/// Pure-Blood SMTPS client (TLS + AUTH PLAIN + single-pass dot-stuffing) over `blood_tls`.
+namespace blood_mail
+
+priv fn smtp_read_reply(mut st: blood_tls.TlsStream, timeout_ms: u32) -> std.Result<(u64, str), str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let full: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    loop {
+        let line: str = match st.read_line(timeout_ms) {
+            .Ok(l) => l,
+            .Err(e) => return .Err { error: e },
+        }
+        if full.len() > 0u64 { full.push_byte(10u8) }
+        full.push_str(line)
+        let lb: [u8] = line
+        // Final SMTP response line starts with 3 digits followed by a space (e.g. "250 OK")
+        if lb.len() >= 4u64
+            && lb[0u64] >= 48u8 && lb[0u64] <= 57u8
+            && lb[1u64] >= 48u8 && lb[1u64] <= 57u8
+            && lb[2u64] >= 48u8 && lb[2u64] <= 57u8
+            && lb[3u64] == 32u8
+        {
+            let code: u64 = std.num.parse_u64(line[0..3]) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            return .Ok { value: (code, std.bytes.Bytes.into_str_lossy(move full)) }
+        }
+        if lb.len() == 3u64
+            && lb[0u64] >= 48u8 && lb[0u64] <= 57u8
+            && lb[1u64] >= 48u8 && lb[1u64] <= 57u8
+            && lb[2u64] >= 48u8 && lb[2u64] <= 57u8
+        {
+            let code: u64 = std.num.parse_u64(line) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            return .Ok { value: (code, std.bytes.Bytes.into_str_lossy(move full)) }
+        }
+    }
+}
+
+/// Single-pass CRLF-normalizing SMTP dot-stuffing with zero intermediate `Vec<str>` allocations.
+pub fn dot_stuff(raw: str) -> str {
+    let src: [u8] = raw
+    let n: u64 = src.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 64u64)
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if src[i] == 10u8 {
+            let line_end: u64 = if i > line_start && src[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if line_start < line_end && src[line_start] == 46u8 {
+                out.push_byte(46u8)
+            }
+            if line_end > line_start {
+                out.push_bytes(src[line_start..line_end])
+            }
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if line_start < n {
+        if src[line_start] == 46u8 {
+            out.push_byte(46u8)
+        }
+        out.push_bytes(src[line_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn smtp_auth_plain_open(mut st: blood_tls.TlsStream, user: str, pass: str, timeout_ms: u32) -> std.Result<(), str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    match smtp_read_reply(mut st, timeout_ms) {
+        .Ok((code, txt)) => if code != 220u64 { return .Err { error: "SMTP greeting failed: ${txt}" } },
+        .Err(e) => return .Err { error: e },
+    }
+    if st.write_str("EHLO flecks.local\r\n", timeout_ms) is .Err(e) { return .Err { error: e } }
+    match smtp_read_reply(mut st, timeout_ms) {
+        .Ok((code, txt)) => if code != 250u64 { return .Err { error: "EHLO failed: ${txt}" } },
+        .Err(e) => return .Err { error: e },
+    }
+    let auth_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(user.len() + pass.len() + 2u64)
+    auth_buf.push_byte(0u8)
+    auth_buf.push_str(user)
+    auth_buf.push_byte(0u8)
+    auth_buf.push_str(pass)
+    let auth_b64: str = base64_encode(auth_buf.view_of())
+    if st.write_str("AUTH PLAIN ${auth_b64}\r\n", timeout_ms) is .Err(e) { return .Err { error: e } }
+    match smtp_read_reply(mut st, timeout_ms) {
+        .Ok((code, txt)) => {
+            if code == 235u64 { return .Ok { value: () } }
+            // Automatic fallback to AUTH LOGIN when AUTH PLAIN is rejected
+            if st.write_str("AUTH LOGIN\r\n", timeout_ms) is .Err(_) {
+                return .Err { error: "SMTP auth failed: ${txt}" }
+            }
+            match smtp_read_reply(mut st, timeout_ms) {
+                .Ok((c1, _)) if c1 == 334u64 => {
+                    let u_b64: str = base64_encode(std.bytes.of_str(user).view_of())
+                    if st.write_str("${u_b64}\r\n", timeout_ms) is .Err(_) {
+                        return .Err { error: "SMTP AUTH LOGIN user write failed" }
+                    }
+                    match smtp_read_reply(mut st, timeout_ms) {
+                        .Ok((c2, _)) if c2 == 334u64 => {
+                            let p_b64: str = base64_encode(std.bytes.of_str(pass).view_of())
+                            if st.write_str("${p_b64}\r\n", timeout_ms) is .Err(_) {
+                                return .Err { error: "SMTP AUTH LOGIN pass write failed" }
+                            }
+                            match smtp_read_reply(mut st, timeout_ms) {
+                                .Ok((c3, t3)) => if c3 == 235u64 { return .Ok { value: () } } else { return .Err { error: "SMTP auth failed: ${t3}" } },
+                                .Err(e) => return .Err { error: e },
+                            }
+                        },
+                        .Ok((_, t2)) => return .Err { error: "SMTP auth failed: ${t2}" },
+                        .Err(e) => return .Err { error: e },
+                    }
+                },
+                _ => return .Err { error: "SMTP auth failed: ${txt}" },
+            }
+        },
+        .Err(e) => return .Err { error: e },
+    }
+}
+
+priv fn smtp_send_open(
+    mut st: blood_tls.TlsStream,
+    user: str,
+    pass: str,
+    from_addr: str,
+    rcpts: Vec<str>,
+    raw_msg: str,
+    timeout_ms: u32,
+) -> std.Result<(), str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    if smtp_auth_plain_open(mut st, user, pass, timeout_ms) is .Err(e) {
+        return .Err { error: e }
+    }
+    if st.write_str("MAIL FROM:<${from_addr}>\r\n", timeout_ms) is .Err(e) { return .Err { error: e } }
+    match smtp_read_reply(mut st, timeout_ms) {
+        .Ok((code, txt)) => if code != 250u64 { return .Err { error: "MAIL FROM failed: ${txt}" } },
+        .Err(e) => return .Err { error: e },
+    }
+    for i in 0..rcpts.len() {
+        if st.write_str("RCPT TO:<${rcpts[i]}>\r\n", timeout_ms) is .Err(e) { return .Err { error: e } }
+        match smtp_read_reply(mut st, timeout_ms) {
+            .Ok((code, txt)) => if code != 250u64 && code != 251u64 { return .Err { error: "RCPT TO failed: ${txt}" } },
+            .Err(e) => return .Err { error: e },
+        }
+    }
+    if st.write_str("DATA\r\n", timeout_ms) is .Err(e) { return .Err { error: e } }
+    match smtp_read_reply(mut st, timeout_ms) {
+        .Ok((code, txt)) => if code != 354u64 { return .Err { error: "DATA refused: ${txt}" } },
+        .Err(e) => return .Err { error: e },
+    }
+    let stuffed: str = "${dot_stuff(raw_msg)}\r\n.\r\n"
+    if st.write_str(stuffed, timeout_ms) is .Err(e) { return .Err { error: e } }
+    match smtp_read_reply(mut st, timeout_ms) {
+        .Ok((code, txt)) => if code != 250u64 { return .Err { error: "Message rejected: ${txt}" } },
+        .Err(e) => return .Err { error: e },
+    }
+    let _ = st.write_str("QUIT\r\n", timeout_ms)
+    .Ok { value: () }
+}
+
+/// Verifies SMTPS connectivity, TLS handshake (`mode`), `EHLO`, and `AUTH PLAIN` without sending mail.
+/// Returns the negotiated TLS backend name on success.
+pub fn smtp_verify_auth(
+    host: str,
+    port: u16,
+    user: str,
+    pass: str,
+    timeout_ms: u32,
+    mode: blood_tls.TlsMode,
+) -> std.Result<str, str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let st: blood_tls.TlsStream = match blood_tls.connect_with_mode(host, port, timeout_ms, mode) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err { error: e },
+    }
+    let bname: str = st.backend_name()
+    let res = smtp_auth_plain_open(mut st, user, pass, timeout_ms)
+    let _ = st.write_str("QUIT\r\n", timeout_ms)
+    st.close()
+    match res {
+        .Ok(_) => .Ok { value: bname },
+        .Err(e) => .Err { error: e },
+    }
+}
+
+/// Sends an RFC 822 message over SMTPS using a reusable preloaded `blood_tls.TlsConnector`.
+pub fn smtp_send_with_connector(
+    conn: blood_tls.TlsConnector,
+    host: str,
+    port: u16,
+    user: str,
+    pass: str,
+    from_addr: str,
+    rcpts: Vec<str>,
+    raw_msg: str,
+) -> std.Result<(), str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, blood_tls.WinSchannel }
+{
+    if rcpts.len() == 0u64 {
+        return .Err { error: "No valid recipient email address" }
+    }
+    let st: blood_tls.TlsStream = match conn.connect(host, port) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err { error: e },
+    }
+    let res = smtp_send_open(mut st, user, pass, from_addr, rcpts, raw_msg, conn.timeout_ms)
+    st.close()
+    res
+}
+
+/// Sends an RFC 822 message over SMTPS (implicit TLS, port 465) using `AUTH PLAIN`.
+pub fn smtp_send(
+    host: str,
+    port: u16,
+    user: str,
+    pass: str,
+    from_addr: str,
+    rcpts: Vec<str>,
+    raw_msg: str,
+    timeout_ms: u32,
+) -> std.Result<(), str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let conn: blood_tls.TlsConnector = match blood_tls.TlsConnector.new(blood_tls.TlsMode.Auto, timeout_ms) {
+        .Ok(c) => c,
+        .Err(e) => return .Err { error: e },
+    }
+    smtp_send_with_connector(conn, host, port, user, pass, from_addr, rcpts, raw_msg)
+}

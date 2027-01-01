@@ -1,0 +1,220 @@
+/// Shared JSON-serializable types for `blood_mail`.
+/// Wire-compatible with Flecks' flat-file JSON cache under `.cache/`.
+namespace blood_mail
+
+pub struct AccountConfig {
+    pub host: str
+    pub imap_port: u16
+    pub smtp_port: u16
+    pub username: str
+    pub password: str
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct SavedAccountRecord {
+    pub host: str = ""
+    pub imap_port: u64 = 993u64
+    pub smtp_port: u64 = 465u64
+    pub username: str = ""
+    pub password: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct SavedAccountMeta {
+    pub host: str = ""
+    pub imap_port: u64 = 993u64
+    pub smtp_port: u64 = 465u64
+    pub username: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct MailAttachment {
+    pub name: str = ""
+    pub kind: str = "FILE"
+    pub size: str = ""
+}
+
+@derive(std.Json)
+pub struct MailHeader {
+    pub uid: u64 = 0u64
+    pub folder: str = "INBOX"
+    pub mailbox: str = "inbox"
+    pub sender: str = ""
+    pub sender_email: str = ""
+    pub initials: str = "FL"
+    pub to_addr: str = ""
+    pub cc_addr: str = ""
+    pub subject: str = "(No subject)"
+    pub preview: str = ""
+    pub time: str = ""
+    pub unread: bool = false
+    pub starred: bool = false
+    pub attachments: Vec<MailAttachment>
+}
+
+@derive(std.Json)
+pub struct SyncResponse {
+    pub ok: bool = false
+    pub error: str = ""
+    pub account_email: str = ""
+    pub host: str = ""
+    pub inbox_total: u64 = 0u64
+    pub inbox_unseen: u64 = 0u64
+    pub sent_total: u64 = 0u64
+    pub drafts_total: u64 = 0u64
+    pub archive_total: u64 = 0u64
+    pub starred_total: u64 = 0u64
+    pub spam_total: u64 = 0u64
+    pub trash_total: u64 = 0u64
+    pub oldest_inbox_uid: u64 = 0u64
+    pub has_more_inbox: bool = false
+    pub emails: Vec<MailHeader>
+}
+
+@derive(std.Json)
+pub struct PageResponse {
+    pub ok: bool = false
+    pub error: str = ""
+    pub account_email: str = ""
+    pub folder: str = "INBOX"
+    pub oldest_uid: u64 = 0u64
+    pub has_more: bool = false
+    pub emails: Vec<MailHeader>
+}
+
+@derive(std.Json)
+pub struct BodyResponse {
+    pub ok: bool = false
+    pub error: str = ""
+    pub account_email: str = ""
+    pub uid: u64 = 0u64
+    pub folder: str = ""
+    pub body: str = ""
+    pub attachments: Vec<MailAttachment>
+}
+
+@derive(std.Json)
+pub struct PrefetchResponse {
+    pub ok: bool = false
+    pub error: str = ""
+    pub account_email: str = ""
+    pub items: Vec<BodyResponse>
+}
+
+@derive(std.Json)
+pub struct FlagResponse {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct SendPayload {
+    pub from: str
+    pub to: str
+    pub cc: str
+    pub bcc: str
+    pub subject: str
+    pub body: str
+    pub attachment_paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct LoginPayload {
+    pub host: str
+    pub imap_port: u64
+    pub smtp_port: u64
+    pub username: str
+    pub password: str
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct LoginResponse {
+    pub ok: bool = false
+    pub error: str = ""
+    pub host: str = ""
+    pub username: str = ""
+    pub name: str = ""
+    pub initials: str = "FL"
+}
+
+@derive(std.Json)
+pub struct SavedDraft {
+    pub id: u64 = 0u64
+    pub account_id: u64 = 1u64
+    pub from_account_id: u64 = 1u64
+    pub to_text: str = ""
+    pub cc_text: str = ""
+    pub bcc_text: str = ""
+    pub show_cc: bool = false
+    pub show_bcc: bool = false
+    pub subject: str = ""
+    pub body: str = ""
+    pub attachment_paths: Vec<str>
+    pub attachment_names: Vec<str>
+    pub attachment_sizes: Vec<str>
+    pub saved_at: str = "Local Draft"
+}
+
+@derive(std.Json)
+pub struct NotifyPrefs {
+    pub enabled: bool = true
+    pub sound: str = "crystal"
+    pub toast_enabled: bool = true
+    pub toast_position: str = "bottom_right"
+    pub run_in_background: bool = true
+    pub run_at_startup: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct SyncOptions {
+    pub inbox_limit: u64 = 25u64
+    pub max_concurrency: u64 = 3u64
+    pub tls_mode: blood_tls.TlsMode = blood_tls.TlsMode.Auto
+}
+
+@derive(Copy, Eq)
+pub struct FetchBodyOptions {
+    pub peek_only: bool = false
+    pub force_refresh: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct PoolConfig {
+    pub max_idle_per_account: u64 = 4u64
+    pub idle_ttl_ms: u64 = 90_000u64
+    pub timeout_ms: u32 = 25_000u32
+    pub tls_mode: blood_tls.TlsMode = blood_tls.TlsMode.Auto
+}
+
+pub struct Rfc822Message {
+    pub from_addr: str
+    pub to_addr: str
+    pub cc_addr: str = ""
+    pub subject: str = ""
+    pub body: str = ""
+    pub attachment_paths: Vec<str>
+    pub nonce: u64 = 0u64
+}
+
+pub struct PrefetchRequest {
+    pub app_dir: str
+    pub account_email: str = ""
+    pub folder: str = "INBOX"
+    pub uids_csv: str
+}
+
+pub fn empty_sync_err(err: str) -> SyncResponse {
+    SyncResponse { ok: false, error: err.clone(), emails: [] }
+}
+
+pub fn empty_page_err(folder: str, err: str) -> PageResponse {
+    PageResponse { ok: false, error: err.clone(), folder: folder.clone(), emails: [] }
+}
+
+pub fn empty_body_err(folder: str, uid: u64, err: str) -> BodyResponse {
+    BodyResponse { ok: false, error: err.clone(), folder: folder.clone(), uid, attachments: [] }
+}

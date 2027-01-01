@@ -1,0 +1,260 @@
+/// Pure-Blood MIME parser, IMAP BODYSTRUCTURE attachment extractor, and RFC 822 message builder.
+namespace blood_mail
+
+pub struct MimeHeaders {
+    pub content_type: str
+    pub transfer_enc: str
+    pub disposition: str
+    pub boundary: str
+    pub filename: str
+}
+
+priv fn extract_param(header_val: str, key_lo: str) -> str {
+    let lo: str = std.text.lower(header_val)
+    let pat: str = "${key_lo}="
+    let at: u64 = lo.find(pat) catch { NotFound { .. } => return "" }
+    let start: u64 = at + pat.len()
+    let hb: [u8] = header_val
+    if start >= hb.len() { return "" }
+    if hb[start] == 34u8 { // '"'
+        let end: u64 = header_val.find_from("\"", start + 1u64) catch { NotFound { .. } => hb.len() }
+        header_val[start + 1u64..end].clone()
+    } else {
+        let semi: u64 = header_val.find_from(";", start) catch { NotFound { .. } => hb.len() }
+        header_val[start..semi].trim().clone()
+    }
+}
+
+pub fn split_header_body(raw: str) -> (str, str) {
+    if (try raw.find("\r\n\r\n")) is .Ok(pos) {
+        return (raw[0..pos].clone(), raw[pos + 4u64..raw.len()].clone())
+    }
+    if (try raw.find("\n\n")) is .Ok(pos) {
+        return (raw[0..pos].clone(), raw[pos + 2u64..raw.len()].clone())
+    }
+    ("", raw.clone())
+}
+
+pub fn unfold_headers(hdr_block: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let lines: Vec<str> = hdr_block.replace("\r\n", "\n").split("\n")
+    for i in 0..lines.len() {
+        let ln: str = lines[i]
+        if ln.len() == 0u64 { continue }
+        let first: u8 = ln.byte(0u64)
+        if (first == 32u8 || first == 9u8) && out.len() > 0u64 {
+            let last_idx: u64 = out.len() - 1u64
+            let (k, v) = out[last_idx].clone()
+            let next_v: str = "${v} ${ln.trim()}"
+            out[last_idx] = (k, next_v)
+        } else {
+            let colon: u64 = ln.find(":") catch { NotFound { .. } => ln.len() }
+            if colon < ln.len() {
+                let k: str = std.text.lower(ln[0..colon].trim().clone())
+                let v: str = ln[colon + 1u64..ln.len()].trim().clone()
+                out.push((k, v))
+            }
+        }
+    }
+    out
+}
+
+pub fn header_get(headers: Vec<(str, str)>, key_lo: str) -> str {
+    for i in 0..headers.len() {
+        if headers[i].0 == key_lo {
+            return headers[i].1.clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_mime_headers(hdr_block: str) -> MimeHeaders {
+    let hdrs: Vec<(str, str)> = unfold_headers(hdr_block)
+    let ct: str = header_get(hdrs, "content-type")
+    let te: str = std.text.lower(header_get(hdrs, "content-transfer-encoding").trim().clone())
+    let disp: str = header_get(hdrs, "content-disposition")
+    let boundary: str = extract_param(ct, "boundary")
+    let fname: str = extract_param(disp, "filename")
+    if fname.len() == 0u64 {
+        fname = extract_param(ct, "name")
+    }
+    MimeHeaders {
+        content_type: std.text.lower(ct),
+        transfer_enc: te,
+        disposition: std.text.lower(disp),
+        boundary,
+        filename: decode_rfc2047(fname),
+    }
+}
+
+priv fn decode_part_body(body_raw: str, enc: str) -> str {
+    if enc == "base64" {
+        let dec: Vec<u8> = base64_decode(body_raw)
+        bytes_to_lossy_utf8(dec.view_of())
+    } else if enc == "quoted-printable" {
+        let dec: Vec<u8> = qp_decode(body_raw)
+        bytes_to_lossy_utf8(dec.view_of())
+    } else {
+        body_raw.clone()
+    }
+}
+
+priv fn walk_mime(raw: str, depth: u64, mut plain_out: str, mut html_out: str, mut atts: Vec<MailAttachment>) {
+    if depth > 6u64 { return }
+    let (hdr_block, body_raw) = split_header_body(raw)
+    let mh: MimeHeaders = parse_mime_headers(hdr_block)
+
+    if mh.content_type.starts_with("multipart/") && mh.boundary.len() > 0u64 {
+        let delim: str = "--${mh.boundary}"
+        let parts: Vec<str> = body_raw.split(delim)
+        for i in 1..parts.len() {
+            let p: str = parts[i]
+            if p.starts_with("--") { break }
+            let trimmed: str = if p.starts_with("\r\n") { p[2..p.len()].clone() }
+                else if p.starts_with("\n") { p[1..p.len()].clone() }
+                else { p.clone() }
+            if trimmed.trim().len() == 0u64 { continue }
+            walk_mime(trimmed, depth + 1u64, mut plain_out, mut html_out, mut atts)
+        }
+        return
+    }
+
+    let is_att: bool = mh.disposition.starts_with("attachment") || (mh.filename.len() > 0u64 && !mh.content_type.starts_with("text/"))
+    if is_att {
+        let nm: str = if mh.filename.len() > 0u64 { mh.filename } else { "attachment" }
+        let est: u64 = if mh.transfer_enc == "base64" { body_raw.len() * 3u64 / 4u64 } else { body_raw.len() }
+        atts.push(MailAttachment {
+            name: nm.clone(),
+            kind: ext_kind(nm),
+            size: format_bytes(est),
+        })
+        return
+    }
+
+    if mh.content_type.starts_with("text/html") {
+        let decoded: str = decode_part_body(body_raw, mh.transfer_enc)
+        if html_out.len() == 0u64 {
+            html_out.push(decoded)
+        }
+    } else if mh.content_type.len() == 0u64 || mh.content_type.starts_with("text/plain") {
+        let decoded: str = decode_part_body(body_raw, mh.transfer_enc)
+        if plain_out.len() == 0u64 {
+            plain_out.push(decoded)
+        }
+    }
+}
+
+/// Parses a full RFC 822 message into `(clean_body_text, attachments)`.
+pub fn parse_full_mime(raw: str) -> (str, Vec<MailAttachment>) {
+    let plain: str = ""
+    let html: str = ""
+    let atts: Vec<MailAttachment> = []
+    walk_mime(raw, 0u64, mut plain, mut html, mut atts)
+
+    let chosen: str = if plain.trim().len() > 0u64 {
+        plain.trim().clone()
+    } else if html.trim().len() > 0u64 {
+        strip_html(html)
+    } else {
+        ""
+    }
+    let capped: str = if chosen.len() > 24_000u64 {
+        chosen[0..chosen.floor_char_boundary(24_000u64)].clone()
+    } else {
+        chosen
+    }
+    (capped, move atts)
+}
+
+/// Quick attachment name extraction from an IMAP `BODYSTRUCTURE` line.
+pub fn extract_bodystructure_attachments(bs: str) -> Vec<MailAttachment> {
+    let out: Vec<MailAttachment> = []
+    let lo: str = std.text.lower(bs)
+    let i: u64 = 0u64
+    while i < lo.len() {
+        let hit: u64 = lo.find_from("\"filename\" \"", i) catch { NotFound { .. } => lo.len() }
+        if hit == lo.len() { break }
+        let start: u64 = hit + 12u64
+        let end: u64 = bs.find_from("\"", start) catch { NotFound { .. } => bs.len() }
+        if end > start && end < bs.len() {
+            let nm: str = decode_rfc2047(bs[start..end].clone())
+            if nm.len() > 0u64 {
+                out.push(MailAttachment { name: nm.clone(), kind: ext_kind(nm), size: "" })
+            }
+        }
+        i = end + 1u64
+    }
+    out
+}
+
+/// Builds a complete RFC 822 message (plain text or `multipart/mixed` with base64 attachments)
+/// into a single pre-sized `std.bytes.Bytes` buffer.
+pub fn build_rfc822_message(m: Rfc822Message) -> str needs { std.sys.Fs } {
+    let clean_subj: str = m.subject.replace("\r", " ").replace("\n", " ").trim().clone()
+    let subj_final: str = if clean_subj.len() > 0u64 { clean_subj } else { "(No subject)" }
+    let norm_body: str = m.body.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    let existing_paths: Vec<str> = []
+    for i in 0..m.attachment_paths.len() {
+        let p: str = m.attachment_paths[i].trim().clone()
+        if p.len() > 0u64 && (std.sys.Fs.exists(p) ?? false) {
+            existing_paths.push(p)
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(norm_body.len() + 512u64)
+    out.push_str("From: ")
+    out.push_str(m.from_addr)
+    out.push_str("\r\nTo: ")
+    out.push_str(m.to_addr)
+    out.push_str("\r\n")
+    let cc_t: str = m.cc_addr.trim().clone()
+    if cc_t.len() > 0u64 {
+        out.push_str("Cc: ")
+        out.push_str(cc_t)
+        out.push_str("\r\n")
+    }
+    out.push_str("Subject: ")
+    out.push_str(subj_final)
+    out.push_str("\r\nMIME-Version: 1.0\r\n")
+
+    if existing_paths.len() == 0u64 {
+        out.push_str("Content-Type: text/plain; charset=UTF-8\r\n")
+        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n")
+        out.push_str(norm_body)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+
+    let boundary: str = "----=_Flecks_${m.nonce}"
+    out.push_str("Content-Type: multipart/mixed; boundary=\"")
+    out.push_str(boundary)
+    out.push_str("\"\r\n\r\n--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Type: text/plain; charset=UTF-8\r\n")
+    out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n")
+    out.push_str(norm_body)
+    out.push_str("\r\n")
+
+    for i in 0..existing_paths.len() {
+        let fp: str = existing_paths[i]
+        if (try std.sys.Fs.read(fp)) is .Ok(data) {
+            let fname: str = path_basename(fp).replace("\"", "_").replace("\r", "_").replace("\n", "_")
+            let mime: str = guess_mime_type(fp)
+            out.push_str("--")
+            out.push_str(boundary)
+            out.push_str("\r\nContent-Type: ")
+            out.push_str(mime)
+            out.push_str("; name=\"")
+            out.push_str(fname)
+            out.push_str("\"\r\nContent-Disposition: attachment; filename=\"")
+            out.push_str(fname)
+            out.push_str("\"\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+            out.push_str(base64_wrap_76(data.view_of()))
+            out.push_str("\r\n")
+        }
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}

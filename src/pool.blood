@@ -1,0 +1,164 @@
+/// Thread-safe, zero-heap-mutex IMAP connection pool for high-concurrency `blood_mail` workloads.
+/// Reuses a single preloaded `blood_tls.TlsConnector` (loaded once) and keeps authenticated
+/// `ImapClient` sessions warm across `std.tasks.PoolTasks` workers.
+namespace blood_mail
+
+priv linear struct PooledImap {
+    pub key: str
+    pub last_used_ms: u64
+    pub client: ImapClient
+}
+
+priv struct PoolState {
+    pub idle: Vec<PooledImap>
+}
+
+pub linear struct ImapPool {
+    priv connector: blood_tls.TlsConnector
+    priv cfg: PoolConfig
+    priv state: std.sync.Mutex<PoolState>
+}
+
+priv fn pool_key(acct: AccountConfig) -> str {
+    "${std.text.lower(acct.host)}:${acct.imap_port}:${std.text.lower(acct.username)}"
+}
+
+priv fn now_ms_u64() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+pub fn ImapPool.new(cfg: PoolConfig) -> std.Result<ImapPool, str>
+    needs { std.sys.TlsRoots }
+{
+    let conn: blood_tls.TlsConnector = match blood_tls.TlsConnector.new(cfg.tls_mode, cfg.timeout_ms) {
+        .Ok(c) => c,
+        .Err(e) => return .Err { error: e },
+    }
+    .Ok {
+        value: ImapPool {
+            connector: conn,
+            cfg,
+            state: std.sync.Mutex.new(PoolState { idle: Vec.new_linear<PooledImap>() }),
+        },
+    }
+}
+
+pub fn ImapPool.idle_count(pool: ImapPool) -> u64 {
+    pool.state.with { mut st =>
+        st.idle.len_linear()
+    }
+}
+
+/// Acquires a warm, NOOP-verified authenticated `ImapClient` for `acct`, or opens a new one
+/// using the pool's shared preloaded `TlsConnector`.
+pub fn ImapPool.acquire(pool: ImapPool, acct: AccountConfig) -> std.Result<ImapClient, str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, blood_tls.WinSchannel }
+{
+    let key: str = pool_key(acct)
+    let now: u64 = now_ms_u64()
+    let ttl: u64 = pool.cfg.idle_ttl_ms
+
+    // Try popping a matching idle session under the lock, then validate/close outside the lock.
+    loop {
+        let (popped, leftover): (Option<PooledImap>, Vec<PooledImap>) = pool.state.with { mut st =>
+            let kept: Vec<PooledImap> = Vec.new_linear<PooledImap>()
+            let found: Option<PooledImap> = .None
+            let matched: bool = false
+            let taken_all: Vec<PooledImap> = std.mem.replace<Vec<PooledImap>>(mut st.idle, Vec.new_linear<PooledImap>())
+            taken_all.drain_with { move entry =>
+                if !matched && entry.key == key {
+                    matched = true
+                    let old = std.mem.replace<Option<PooledImap>>(mut found, .Some(move entry))
+                    if move old is .Some(prev) {
+                        kept.push_linear(move prev)
+                    }
+                } else {
+                    kept.push_linear(move entry)
+                }
+            }
+            let prev_slot: Vec<PooledImap> = std.mem.replace<Vec<PooledImap>>(mut st.idle, move kept)
+            (move found, move prev_slot)
+        }
+        leftover.drain_with { move unused =>
+            let PooledImap { key: _, last_used_ms: _, client } = move unused
+            client.close()
+        }
+
+        match move popped {
+            .Some(entry) => {
+                let PooledImap { key: _, last_used_ms, client } = move entry
+                let age: u64 = if now >= last_used_ms { now - last_used_ms } else { 0u64 }
+                if age <= ttl && client.noop() {
+                    return .Ok { value: move client }
+                }
+                client.close()
+                // Loop to check for another idle connection
+            },
+            .None => break,
+        }
+    }
+
+    // No warm idle session available: open a fresh connection reusing the shared TrustStore
+    let fresh: ImapClient = match ImapClient.connect_with_connector(pool.connector, acct.host, acct.imap_port) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err { error: e },
+    }
+    match fresh.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") {
+        .Ok(r) => {
+            if r.ok {
+                .Ok { value: move fresh }
+            } else {
+                fresh.close()
+                .Err { error: "IMAP login failed: ${r.status_line}" }
+            }
+        },
+        .Err(e) => {
+            fresh.close()
+            .Err { error: e }
+        },
+    }
+}
+
+/// Returns a healthy authenticated `ImapClient` to the pool (or closes it cleanly if full).
+pub fn ImapPool.release(pool: ImapPool, acct: AccountConfig, move client: ImapClient)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let key: str = pool_key(acct)
+    let now: u64 = now_ms_u64()
+    let max_idle: u64 = pool.cfg.max_idle_per_account
+
+    let rejected: Option<ImapClient> = pool.state.with { mut st =>
+        if max_idle == 0u64 {
+            return .Some(move client)
+        }
+        let cur_for_key: u64 = 0u64
+        let v = st.idle.view_linear()
+        for i in 0..v.len() {
+            if v[i].key == key {
+                cur_for_key += 1u64
+            }
+        }
+        if cur_for_key < max_idle {
+            st.idle.push_linear(PooledImap { key, last_used_ms: now, client: move client })
+            .None
+        } else {
+            .Some(move client)
+        }
+    }
+    if move rejected is .Some(c) {
+        c.close()
+    }
+}
+
+/// Cleanly logs out and closes every idle IMAP connection in the pool.
+pub fn ImapPool.close(move pool: ImapPool)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let ImapPool { connector: _, cfg: _, state } = move pool
+    let inner: PoolState = std.sync.Mutex.into_inner(move state)
+    let PoolState { idle } = move inner
+    idle.drain_with { move entry =>
+        let PooledImap { key: _, last_used_ms: _, client } = move entry
+        client.close()
+    }
+}

@@ -1,0 +1,470 @@
+/// Pure-Blood Base64, Quoted-Printable, RFC 2047, HTML stripping, and email formatting helpers.
+/// Optimized hot paths: single `[u8]` slice bindings and pre-sized `std.bytes.Bytes` output buffers.
+namespace blood_mail
+
+priv const B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn b64_val(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 { (b - 65u8).to_i32() }
+    else if b >= 97u8 && b <= 122u8 { (b - 97u8).to_i32() + 26i32 }
+    else if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() + 52i32 }
+    else if b == 43u8 { 62i32 }
+    else if b == 47u8 { 63i32 }
+    else { -1i32 }
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 65u8).to_i32() + 10i32 }
+    else if b >= 97u8 && b <= 102u8 { (b - 97u8).to_i32() + 10i32 }
+    else { -1i32 }
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let n: u64 = data.len()
+    if n == 0u64 { return "" }
+    let alpha: [u8] = B64_ALPHABET
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity((n + 2u64) / 3u64 * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let a: u32 = data[i].to_u32()
+        let has_b: bool = (i + 1u64) < n
+        let has_c: bool = (i + 2u64) < n
+        let b: u32 = if has_b { data[i + 1u64].to_u32() } else { 0u32 }
+        let c: u32 = if has_c { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple: u32 = (a << 16u32) | (b << 8u32) | c
+        out.push_byte(alpha[((triple >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((triple >> 12u32) & 63u32).to_u64()])
+        if has_b { out.push_byte(alpha[((triple >> 6u32) & 63u32).to_u64()]) } else { out.push_byte(61u8) }
+        if has_c { out.push_byte(alpha[(triple & 63u32).to_u64()]) } else { out.push_byte(61u8) }
+        i += 3u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn base64_wrap_76(data: [u8]) -> str {
+    let enc: str = base64_encode(data)
+    let n: u64 = enc.len()
+    if n <= 76u64 { return enc }
+    let enc_b: [u8] = enc
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + (n / 76u64) * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = if n - i > 76u64 { i + 76u64 } else { n }
+        out.push_bytes(enc_b[i..end])
+        if end < n {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        }
+        i = end
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn base64_decode(s: str) -> Vec<u8> {
+    let src: [u8] = s
+    let n: u64 = src.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 3u64 / 4u64 + 4u64)
+    let v0: i32 = 0i32
+    let v1: i32 = 0i32
+    let v2: i32 = 0i32
+    let v3: i32 = 0i32
+    let cnt: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = src[i]
+        if b == 61u8 { break }
+        let v: i32 = b64_val(b)
+        if v < 0i32 { continue }
+        if cnt == 0u64 { v0 = v }
+        else if cnt == 1u64 { v1 = v }
+        else if cnt == 2u64 { v2 = v }
+        else { v3 = v }
+        cnt += 1u64
+        if cnt == 4u64 {
+            out.push_byte(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+            out.push_byte((((v1 & 15i32) << 4i32) | (v2 >> 2i32)).to_u8())
+            out.push_byte((((v2 & 3i32) << 6i32) | v3).to_u8())
+            cnt = 0u64
+        }
+    }
+    if cnt == 2u64 {
+        out.push_byte(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+    } else if cnt == 3u64 {
+        out.push_byte(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+        out.push_byte((((v1 & 15i32) << 4i32) | (v2 >> 2i32)).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn qp_decode(s: str) -> Vec<u8> {
+    let src: [u8] = s
+    let n: u64 = src.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b == 61u8 && i + 1u64 < n {
+            let n1: u8 = src[i + 1u64]
+            if n1 == 13u8 && i + 2u64 < n && src[i + 2u64] == 10u8 {
+                i += 3u64
+                continue
+            }
+            if n1 == 10u8 {
+                i += 2u64
+                continue
+            }
+            if i + 2u64 < n {
+                let h1: i32 = hex_val(n1)
+                let h2: i32 = hex_val(src[i + 2u64])
+                if h1 >= 0i32 && h2 >= 0i32 {
+                    out.push_byte(((h1 << 4i32) | h2).to_u8())
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn bytes_to_lossy_utf8(raw: [u8]) -> str {
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Decodes RFC 2047 encoded words (`=?charset?B?...?=` and `=?charset?Q?...?=`).
+pub fn decode_rfc2047(s: str) -> str {
+    if !s.contains("=?") { return s.clone() }
+    let src_b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src_b.len())
+    let i: u64 = 0u64
+    let n: u64 = src_b.len()
+    while i < n {
+        let start: u64 = s.find_from("=?", i) catch { NotFound { .. } => n }
+        if start == n {
+            out.push_bytes(src_b[i..n])
+            break
+        }
+        if start > i {
+            out.push_bytes(src_b[i..start])
+        }
+        let q1: u64 = s.find_from("?", start + 2u64) catch { NotFound { .. } => n }
+        let q2: u64 = if q1 < n { s.find_from("?", q1 + 1u64) catch { NotFound { .. } => n } } else { n }
+        let end: u64 = if q2 < n { s.find_from("?=", q2 + 1u64) catch { NotFound { .. } => n } } else { n }
+        if end < n && q2 == q1 + 2u64 {
+            let enc_b: u8 = src_b[q1 + 1u64]
+            let payload: str = s[q2 + 1u64..end].clone()
+            if enc_b == 66u8 || enc_b == 98u8 {
+                let dec: Vec<u8> = base64_decode(payload)
+                out.push_bytes(dec.view_of())
+            } else if enc_b == 81u8 || enc_b == 113u8 {
+                let rep: str = payload.replace("_", " ")
+                let dec: Vec<u8> = qp_decode(rep)
+                out.push_bytes(dec.view_of())
+            } else {
+                out.push_bytes(src_b[start..end + 2u64])
+            }
+            i = end + 2u64
+        } else {
+            out.push_str("=?")
+            i = start + 2u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_html_entity(mut out: std.bytes.Bytes, ent: str) {
+    let lo: str = std.text.lower(ent)
+    if lo == "nbsp" { out.push_byte(32u8) }
+    else if lo == "amp" { out.push_byte(38u8) }
+    else if lo == "lt" { out.push_byte(60u8) }
+    else if lo == "gt" { out.push_byte(62u8) }
+    else if lo == "quot" { out.push_byte(34u8) }
+    else if lo == "apos" || lo == "#39" { out.push_byte(39u8) }
+    else if lo.starts_with("#x") {
+        let lo_b: [u8] = lo
+        let code: u64 = 0u64
+        let ok: bool = for i in 2..lo_b.len() {
+            let hv: i32 = hex_val(lo_b[i])
+            if hv < 0i32 { break false }
+            code = code * 16u64 + hv.to_u64()
+        } else { true }
+        if ok && code >= 32u64 && code < 127u64 {
+            out.push_byte(code.to_u8())
+        } else {
+            out.push_byte(32u8)
+        }
+    } else if lo.starts_with("#") {
+        let code: u64 = std.num.parse_u64(lo[1..lo.len()]) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        if code >= 32u64 && code < 127u64 {
+            out.push_byte(code.to_u8())
+        } else {
+            out.push_byte(32u8)
+        }
+    } else {
+        out.push_byte(38u8)
+        out.push_str(ent)
+        out.push_byte(59u8)
+    }
+}
+
+priv fn find_tag_end_ci(lo: str, close_tag: str, from: u64) -> u64 {
+    let at: u64 = lo.find_from(close_tag, from) catch { NotFound { .. } => return lo.len() }
+    let gt: u64 = lo.find_from(">", at) catch { NotFound { .. } => return lo.len() }
+    gt + 1u64
+}
+
+/// Aggressive pure-Blood HTML/CSS/MSO stripper producing clean readable plain text.
+pub fn strip_html(raw: str) -> str {
+    let n: u64 = raw.len()
+    if n == 0u64 { return "" }
+    let raw_b: [u8] = raw
+    let lo: str = std.text.lower(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+
+    while i < n {
+        let ch: u8 = raw_b[i]
+        if ch == 60u8 { // '<'
+            if i + 4u64 <= n && raw_b[i + 1u64] == 33u8 && raw_b[i + 2u64] == 45u8 && raw_b[i + 3u64] == 45u8 {
+                let end_c: u64 = raw.find_from("-->", i + 4u64) catch { NotFound { .. } => n }
+                i = if end_c < n { end_c + 3u64 } else { n }
+                continue
+            }
+            let gt: u64 = raw.find_from(">", i + 1u64) catch { NotFound { .. } => n }
+            if gt == n { break }
+            let tag_lo: str = lo[i + 1u64..gt].trim().clone()
+            let tag_b: [u8] = tag_lo
+            if tag_lo.starts_with("style") && (tag_b.len() == 5u64 || tag_b[5u64] <= 32u8) {
+                i = find_tag_end_ci(lo, "</style", gt + 1u64)
+                continue
+            }
+            if tag_lo.starts_with("script") && (tag_b.len() == 6u64 || tag_b[6u64] <= 32u8) {
+                i = find_tag_end_ci(lo, "</script", gt + 1u64)
+                continue
+            }
+            if tag_lo.starts_with("head") && (tag_b.len() == 4u64 || tag_b[4u64] <= 32u8) {
+                i = find_tag_end_ci(lo, "</head", gt + 1u64)
+                continue
+            }
+            if tag_lo.starts_with("br") || tag_lo.starts_with("p") || tag_lo.starts_with("/p")
+                || tag_lo.starts_with("div") || tag_lo.starts_with("/div")
+                || tag_lo.starts_with("tr") || tag_lo.starts_with("/tr")
+                || tag_lo.starts_with("li") || tag_lo.starts_with("/h") {
+                out.push_byte(10u8)
+            } else {
+                out.push_byte(32u8)
+            }
+            i = gt + 1u64
+        } else if ch == 38u8 { // '&'
+            let semi: u64 = raw.find_from(";", i + 1u64) catch { NotFound { .. } => n }
+            if semi < n && semi - i <= 10u64 {
+                push_html_entity(mut out, raw[i + 1u64..semi].clone())
+                i = semi + 1u64
+            } else {
+                out.push_byte(38u8)
+                i += 1u64
+            }
+        } else {
+            let next_lt: u64 = raw.find_from("<", i) catch { NotFound { .. } => n }
+            let next_amp: u64 = raw.find_from("&", i) catch { NotFound { .. } => n }
+            let stop: u64 = if next_lt < next_amp { next_lt } else { next_amp }
+            if stop > i {
+                out.push_bytes(raw_b[i..stop])
+                i = stop
+            } else {
+                i += 1u64
+            }
+        }
+    }
+
+    // Collapse runs of blank lines & trim each line into a single output buffer
+    let stripped: str = std.bytes.Bytes.into_str_lossy(move out)
+    let lines: Vec<str> = stripped.lines()
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stripped.len())
+    let blank_run: u64 = 0u64
+    let prev_line: str = ""
+    for li in 0..lines.len() {
+        let ln: str = lines[li].trim().replace("\r", "")
+        if ln.len() == 0u64 {
+            if blank_run == 0u64 && cleaned.len() > 0u64 {
+                cleaned.push_byte(10u8)
+            }
+            blank_run += 1u64
+        } else {
+            if ln != prev_line {
+                if cleaned.len() > 0u64 { cleaned.push_byte(10u8) }
+                cleaned.push_str(ln)
+                prev_line = ln
+            }
+            blank_run = 0u64
+        }
+    }
+    let result: str = std.bytes.Bytes.into_str_lossy(move cleaned)
+    result.trim().clone()
+}
+
+pub fn account_slug(email: str) -> str {
+    slugify(email, true)
+}
+
+pub fn folder_slug(folder: str) -> str {
+    slugify(folder, false)
+}
+
+priv fn slugify(s: str, lower: bool) -> str {
+    let raw: str = if lower { std.text.lower(s) } else { s.clone() }
+    let bytes: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let prev_us: bool = true
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if ok {
+            out.push_byte(b)
+            prev_us = false
+        } else if !prev_us {
+            out.push_byte(95u8)
+            prev_us = true
+        }
+    }
+    let res: str = std.bytes.Bytes.into_str_lossy(move out)
+    if res.ends_with("_") && res.len() > 1u64 {
+        res[0..res.len() - 1u64].clone()
+    } else if res.len() == 0u64 {
+        "default"
+    } else {
+        res
+    }
+}
+
+pub fn parse_from_header(raw_from: str, fallback: str) -> (str, str) {
+    let dec: str = decode_rfc2047(raw_from).trim().clone()
+    if dec.len() == 0u64 {
+        return (fallback.clone(), fallback.clone())
+    }
+    let lt: u64 = dec.find("<") catch { NotFound { .. } => dec.len() }
+    if lt < dec.len() {
+        let gt: u64 = dec.find_from(">", lt + 1u64) catch { NotFound { .. } => dec.len() }
+        let email: str = dec[lt + 1u64..gt].trim().clone()
+        let nm: str = dec[0..lt].trim().replace("\"", "")
+        let final_nm: str = if nm.len() > 0u64 { nm } else { email.clone() }
+        return (final_nm, email)
+    }
+    let at: u64 = dec.find("@") catch { NotFound { .. } => dec.len() }
+    if at < dec.len() {
+        let nm: str = dec[0..at].trim().clone()
+        (if nm.len() > 0u64 { nm } else { dec.clone() }, dec)
+    } else {
+        (dec.clone(), fallback.clone())
+    }
+}
+
+pub fn split_addresses(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<str> = s.replace(";", ",").split(",")
+    for i in 0..parts.len() {
+        let p: str = parts[i].trim().clone()
+        if p.len() == 0u64 { continue }
+        let lt: u64 = p.find("<") catch { NotFound { .. } => p.len() }
+        let addr: str = if lt < p.len() {
+            let gt: u64 = p.find_from(">", lt + 1u64) catch { NotFound { .. } => p.len() }
+            p[lt + 1u64..gt].trim().clone()
+        } else { p }
+        if addr.contains("@") {
+            out.push(addr)
+        }
+    }
+    out
+}
+
+pub fn make_initials(name: str, email: str) -> str {
+    let src: str = if name.trim().len() > 0u64 { name.trim().clone() } else { email.trim().clone() }
+    if src.len() == 0u64 { return "FL" }
+    let up: str = std.text.upper(src)
+    let words: Vec<str> = up.split(" ")
+    if words.len() >= 2u64 && words[0].len() > 0u64 && words[1].len() > 0u64 {
+        let w0: [u8] = words[0]
+        let w1: [u8] = words[1]
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+        b.push_byte(w0[0u64])
+        b.push_byte(w1[0u64])
+        return std.bytes.Bytes.into_str_lossy(move b)
+    }
+    let up_b: [u8] = up
+    if up_b.len() >= 2u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+        b.push_byte(up_b[0u64])
+        b.push_byte(up_b[1u64])
+        std.bytes.Bytes.into_str_lossy(move b)
+    } else {
+        up[0..1].clone()
+    }
+}
+
+pub fn format_short_date(raw_date: str) -> str {
+    let s: str = raw_date.trim().clone()
+    if s.len() == 0u64 { return "" }
+    let comma: u64 = s.find(",") catch { NotFound { .. } => 0u64 }
+    let body: str = if comma > 0u64 && comma + 1u64 < s.len() { s[comma + 1u64..s.len()].trim().clone() } else { s }
+    let parts: Vec<str> = body.split(" ")
+    if parts.len() >= 2u64 && parts[0].len() <= 2u64 && parts[1].len() == 3u64 {
+        return "${parts[1]} ${parts[0]}"
+    }
+    if body.len() > 12u64 { body[0..12].clone() } else { body }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes == 0u64 { return "" }
+    if bytes < 1024u64 { return "${bytes} B" }
+    if bytes < 1_048_576u64 { return "${(bytes + 512u64) / 1024u64} KB" }
+    let mb_x10: u64 = (bytes * 10u64 + 524_288u64) / 1_048_576u64
+    "${mb_x10 / 10u64}.${mb_x10 % 10u64} MB"
+}
+
+pub fn ext_kind(name: str) -> str {
+    let nb: [u8] = name
+    let dot: Option<u64> = .None
+    for i in 0..nb.len() {
+        if nb[i] == 46u8 { dot = .Some(i) }
+    }
+    match dot {
+        .Some(d) if d + 1u64 < nb.len() => {
+            let ext: str = std.text.upper(name[d + 1u64..nb.len()].clone())
+            if ext.len() > 5u64 { ext[0..5].clone() } else { ext }
+        },
+        _ => "FILE",
+    }
+}
+
+pub fn guess_mime_type(file_path: str) -> str {
+    let lo: str = std.text.lower(file_path)
+    if lo.ends_with(".pdf") { "application/pdf" }
+    else if lo.ends_with(".png") { "image/png" }
+    else if lo.ends_with(".jpg") || lo.ends_with(".jpeg") { "image/jpeg" }
+    else if lo.ends_with(".gif") { "image/gif" }
+    else if lo.ends_with(".webp") { "image/webp" }
+    else if lo.ends_with(".txt") { "text/plain; charset=UTF-8" }
+    else if lo.ends_with(".csv") { "text/csv; charset=UTF-8" }
+    else if lo.ends_with(".json") { "application/json" }
+    else if lo.ends_with(".zip") { "application/zip" }
+    else if lo.ends_with(".docx") { "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    else if lo.ends_with(".xlsx") { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+    else { "application/octet-stream" }
+}
+
+pub fn path_basename(p: str) -> str {
+    let pb: [u8] = p
+    let last_sep: Option<u64> = .None
+    for i in 0..pb.len() {
+        let b: u8 = pb[i]
+        if b == 92u8 || b == 47u8 {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(idx) if idx + 1u64 < pb.len() => p[idx + 1u64..pb.len()].clone(),
+        _ => p.clone(),
+    }
+}

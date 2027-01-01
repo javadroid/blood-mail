@@ -1,0 +1,371 @@
+/// Unit, concurrency, & env-gated live integration tests for `blood_mail`.
+namespace blood_mail
+
+test "base64 encode and decode roundtrip" {
+    let raw: Vec<u8> = std.bytes.of_str("Hello, Flecks!")
+    let enc: str = base64_encode(raw.view_of())
+    assert(enc == "SGVsbG8sIEZsZWNrcyE=")
+    let dec: Vec<u8> = base64_decode(enc)
+    assert(bytes_to_lossy_utf8(dec.view_of()) == "Hello, Flecks!")
+}
+
+test "quoted-printable and rfc2047 decode cleanly" {
+    let qp: Vec<u8> = qp_decode("Hello=20World=\r\n!")
+    assert(bytes_to_lossy_utf8(qp.view_of()) == "Hello World!")
+    let hdr: str = decode_rfc2047("=?UTF-8?B?SGVsbG8gV29ybGQ=?=")
+    assert(hdr == "Hello World")
+}
+
+test "strip_html removes style/script/comments and decodes entities" {
+    let html: str = "<html><head><style>body{color:red}</style></head><body><!-- hi --><p>Hello &amp; welcome!</p><div>Line 2</div></body></html>"
+    let clean: str = strip_html(html)
+    assert(clean.contains("Hello & welcome!"))
+    assert(clean.contains("Line 2"))
+    assert(!clean.contains("<p>"))
+    assert(!clean.contains("color:red"))
+}
+
+test "dot_stuff preserves CRLF and stuffs only leading dots" {
+    let stuffed: str = dot_stuff("line1\n.hidden\nmid . dot\r\n..double\nend")
+    assert(stuffed == "line1\r\n..hidden\r\nmid . dot\r\n...double\r\nend")
+}
+
+test "parse_full_mime extracts text and attachment metadata" {
+    let raw: str = "From: Alice <alice@example.com>\r\nContent-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n--B1\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nBody text here\r\n--B1\r\nContent-Type: application/pdf; name=\"doc.pdf\"\r\nContent-Disposition: attachment; filename=\"doc.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B1--\r\n"
+    let (body, atts) = parse_full_mime(raw)
+    assert(body == "Body text here")
+    assert(atts.len() == 1u64)
+    assert(atts[0].name == "doc.pdf")
+    assert(atts[0].kind == "PDF")
+}
+
+test "imap search UID and status count parsing" {
+    let lines: Vec<ImapLine> = [
+        ImapLine { head: "* STATUS \"INBOX\" (MESSAGES 42 UNSEEN 7)", literals: [] },
+    ]
+    let (msgs, unseen) = parse_status_counts(lines)
+    assert(msgs == 42u64)
+    assert(unseen == 7u64)
+
+    let slines: Vec<ImapLine> = [
+        ImapLine { head: "* SEARCH 12 45 99", literals: [] },
+    ]
+    let uids: Vec<u64> = parse_search_uids(slines)
+    assert(uids.len() == 3u64)
+    assert(uids[2] == 99u64)
+}
+
+test "parse_list_folders handles Dovecot and standard IMAP styles" {
+    let lines: Vec<ImapLine> = [
+        ImapLine { head: "* LIST (\\HasChildren) \".\" INBOX", literals: [] },
+        ImapLine { head: "* LIST (\\HasNoChildren \\Sent) \".\" \"INBOX.Sent\"", literals: [] },
+        ImapLine { head: "* LIST (\\Noselect) \"/\" \"[Gmail]\"", literals: [] },
+        ImapLine { head: "* LIST (\\HasNoChildren) \"/\" \"Sent\"", literals: [] },
+        ImapLine { head: "* LIST (\\HasNoChildren) \"/\" \"Junk\"", literals: [] },
+        ImapLine { head: "* LIST (\\HasNoChildren) \"/\" \"Trash\"", literals: [] },
+        ImapLine { head: "* LIST (\\HasNoChildren) \"/\" \"Deleted Messages\"", literals: [] },
+    ]
+    let folders: Vec<str> = parse_list_folders(lines)
+    assert(folders.len() == 6u64)
+    assert(folders[0] == "INBOX")
+    assert(folders[1] == "INBOX.Sent")
+    assert(folders[2] == "Sent")
+    assert(folders[3] == "Junk")
+    assert(folders[4] == "Trash")
+    assert(folders[5] == "Deleted Messages")
+    assert(map_folder_key("INBOX.Sent") == "sent")
+    assert(map_folder_key("Junk") == "spam")
+    assert(map_folder_key("Deleted Messages") == "trash")
+}
+
+test "wav chime synthesizer generates valid 44.1kHz RIFF WAVE bytes" {
+    let wav: Vec<u8> = build_wav_bytes("crystal")
+    assert(wav.len() > 40_000u64)
+    assert(wav[0] == 82u8 && wav[1] == 73u8 && wav[2] == 70u8 && wav[3] == 70u8)
+    assert(wav[8] == 87u8 && wav[9] == 65u8 && wav[10] == 86u8 && wav[11] == 69u8)
+}
+
+test "address, slug, and initials helpers" {
+    assert(account_slug("User.Name@Example.COM") == "user_name_example_com")
+    let (nm, em) = parse_from_header("\"Jane Doe\" <jane@example.com>", "fallback@x.co")
+    assert(nm == "Jane Doe")
+    assert(em == "jane@example.com")
+    assert(make_initials(nm, em) == "JD")
+}
+
+test "build_rfc822_message builds plain and multipart/mixed attachments" {
+    provide { std.sys.Host } {
+        let plain: str = build_rfc822_message(Rfc822Message {
+            from_addr: "a@example.com",
+            to_addr: "b@example.com",
+            cc_addr: "c@example.com",
+            subject: "Hi",
+            body: "Line 1\nLine 2",
+            attachment_paths: [],
+            nonce: 42u64,
+        })
+        assert(plain.contains("From: a@example.com\r\n"))
+        assert(plain.contains("To: b@example.com\r\n"))
+        assert(plain.contains("Cc: c@example.com\r\n"))
+        assert(plain.contains("Subject: Hi\r\n"))
+        assert(plain.contains("Content-Type: text/plain; charset=UTF-8\r\n"))
+        assert(plain.contains("Line 1\r\nLine 2"))
+
+        let td = match (try std.r#test.TempDir.with_prefix("bmail_rfc_")) {
+            .Ok(t) => move t,
+            .Err(_) => { assert(false); return },
+        }
+        let att_path: str = "${td.path()}\\hello.txt"
+        let wrote: bool = (try std.sys.write_text(att_path, "Attachment body")) is .Ok(_)
+        assert(wrote)
+        let mixed: str = build_rfc822_message(Rfc822Message {
+            from_addr: "a@example.com",
+            to_addr: "b@example.com",
+            subject: "With Att",
+            body: "See file",
+            attachment_paths: [att_path],
+            nonce: 99u64,
+        })
+        assert(mixed.contains("multipart/mixed; boundary=\"----=_Flecks_99\""))
+        assert(mixed.contains("filename=\"hello.txt\""))
+        assert(mixed.contains("Content-Transfer-Encoding: base64"))
+        assert(mixed.contains(base64_encode(std.bytes.of_str("Attachment body").view_of())))
+        let _ = try td.close()
+    }
+}
+
+test "store roundtrips accounts, removal, notify prefs, and sound wav in TempDir" {
+    provide { std.sys.Host } {
+        let td = match (try std.r#test.TempDir.with_prefix("bmail_store_")) {
+            .Ok(t) => move t,
+            .Err(_) => { assert(false); return },
+        }
+        let dir: str = td.path()
+
+        let recs: Vec<SavedAccountRecord> = [
+            SavedAccountRecord {
+                host: "mail.example.com",
+                imap_port: 993u64,
+                smtp_port: 465u64,
+                username: "alice@example.com",
+                password: "secret-value",
+                name: "Alice",
+            },
+        ]
+        save_saved_accounts(dir, recs)
+        let active: Vec<AccountConfig> = list_active_accounts(dir)
+        assert(active.len() == 1u64)
+        assert(active[0].username == "alice@example.com")
+        assert(active[0].host == "mail.example.com")
+
+        let prefs: NotifyPrefs = NotifyPrefs {
+            enabled: false,
+            sound: "chime",
+            toast_enabled: true,
+            toast_position: "top_right",
+            run_in_background: false,
+            run_at_startup: false,
+        }
+        save_notify_prefs(dir, prefs)
+        let loaded_prefs: NotifyPrefs = load_notify_prefs(dir)
+        assert(!loaded_prefs.enabled)
+        assert(loaded_prefs.sound == "chime")
+        assert(loaded_prefs.toast_position == "top_right")
+        assert(!loaded_prefs.run_in_background)
+
+        let wav_path: str = ensure_sound_wav(dir, "chime")
+        assert(std.sys.Fs.exists(wav_path) ?? false)
+
+        let rm: FlagResponse = remove_account(dir, "alice@example.com")
+        assert(rm.ok)
+        assert(list_active_accounts(dir).len() == 0u64)
+
+        let _ = try td.close()
+    }
+}
+
+priv fn run_live_suite(tmp_dir: str, env_src: str) -> std.Result<(), str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, blood_tls.WinSchannel }
+{
+    let env_raw_opt: Option<str> = try std.sys.Fs.read_text(env_src)
+    let env_raw: str = match env_raw_opt {
+        .Some(t) => t,
+        .None => return .Err { error: "Could not read BLOOD_MAIL_LIVE_ENV file" },
+    }
+    if (try std.sys.write_text("${tmp_dir}\\.env", env_raw)) is .Err(_) {
+        return .Err { error: "Could not copy .env into temp dir" }
+    }
+    let acct: AccountConfig = match load_env_account(tmp_dir) {
+        .Some(a) => a,
+        .None => return .Err { error: "Temp .env missing EMAIL_HOST/USERNAME/PASSWORD" },
+    }
+
+    // 1) IMAP connect + LOGIN via BOTH Pure-Blood TLS 1.3 and Windows Schannel fallback
+    let c_pure = match ImapClient.connect_with_mode(acct.host, acct.imap_port, 20_000u32, blood_tls.TlsMode.PureOnly) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err { error: "IMAP PureOnly connect failed: ${e}" },
+    }
+    let lp_res = c_pure.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}")
+    c_pure.close()
+    match lp_res {
+        .Ok(r) => if !r.ok { return .Err { error: "IMAP PureOnly LOGIN failed: ${r.status_line}" } },
+        .Err(e) => return .Err { error: "IMAP PureOnly LOGIN err: ${e}" },
+    }
+    let _ = dbg("LIVE_1_IMAP_PURE_LOGIN_OK")
+
+    let c_sch = match ImapClient.connect_with_mode(acct.host, acct.imap_port, 20_000u32, blood_tls.TlsMode.FallbackOnly) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err { error: "IMAP Schannel connect failed: ${e}" },
+    }
+    let ls_res = c_sch.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}")
+    c_sch.close()
+    match ls_res {
+        .Ok(r) => if !r.ok { return .Err { error: "IMAP Schannel LOGIN failed: ${r.status_line}" } },
+        .Err(e) => return .Err { error: "IMAP Schannel LOGIN err: ${e}" },
+    }
+    let _ = dbg("LIVE_1_IMAP_SCHANNEL_LOGIN_OK")
+
+    // 2) Sequential vs concurrent folder sync timing
+    let t_seq: u64 = std.sys.Clock.now()
+    let sync: SyncResponse = sync_account(tmp_dir, "", 10u64)
+    let seq_ms: u64 = (std.sys.Clock.now() - t_seq) / 1_000_000u64
+    if !sync.ok { return .Err { error: "sync_account failed: ${sync.error}" } }
+    if sync.inbox_total == 0u64 || sync.emails.len() == 0u64 {
+        return .Err { error: "sync_account returned empty inbox" }
+    }
+
+    let t_par: u64 = std.sys.Clock.now()
+    let sync_par: SyncResponse = sync_account_concurrent(tmp_dir, "", SyncOptions { inbox_limit: 10u64, max_concurrency: 3u64, tls_mode: blood_tls.TlsMode.Auto })
+    let par_ms: u64 = (std.sys.Clock.now() - t_par) / 1_000_000u64
+    if !sync_par.ok || sync_par.inbox_total == 0u64 {
+        return .Err { error: "sync_account_concurrent failed: ${sync_par.error}" }
+    }
+    let _ = dbg("LIVE_2_SYNC_OK seq_ms=${seq_ms} conc_ms=${par_ms} inbox=${sync_par.inbox_total} unseen=${sync_par.inbox_unseen} sent=${sync_par.sent_total} starred=${sync_par.starred_total} fetched=${sync_par.emails.len()}")
+
+    let inbox_uids: Vec<u64> = []
+    let uids_csv: str = ""
+    for i in 0..sync_par.emails.len() {
+        if sync_par.emails[i].folder == "INBOX" && inbox_uids.len() < 4u64 {
+            let u: u64 = sync_par.emails[i].uid
+            inbox_uids.push(u)
+            if uids_csv.len() > 0u64 { uids_csv.push(",") }
+            uids_csv.push("${u}")
+        }
+    }
+    if inbox_uids.len() == 0u64 { return .Err { error: "No INBOX UIDs found" } }
+    let first_uid: u64 = inbox_uids[0]
+    let oldest_uid: u64 = sync_par.oldest_inbox_uid
+
+    if load_cached_sync(tmp_dir, acct.username) is .None {
+        return .Err { error: "load_cached_sync returned None after sync" }
+    }
+
+    // 3) Single-RTT batched prefetch_bodies (uncached)
+    let t_pf: u64 = std.sys.Clock.now()
+    let pf: PrefetchResponse = prefetch_bodies(PrefetchRequest {
+        app_dir: tmp_dir.clone(),
+        account_email: "",
+        folder: "INBOX",
+        uids_csv: uids_csv.clone(),
+    })
+    let pf_ms: u64 = (std.sys.Clock.now() - t_pf) / 1_000_000u64
+    if !pf.ok || pf.items.len() == 0u64 { return .Err { error: "prefetch_bodies failed: ${pf.error}" } }
+    let _ = dbg("LIVE_3_BATCH_PREFETCH_OK items=${pf.items.len()} ms=${pf_ms}")
+
+    // 4) ImapPool: 4-way concurrent fetch_body_pooled (force_refresh=true so all 4 hit network!)
+    let pool: ImapPool = match ImapPool.new(PoolConfig { max_idle_per_account: 4u64, idle_ttl_ms: 90_000u64, timeout_ms: 20_000u32, tls_mode: blood_tls.TlsMode.Auto }) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err { error: "ImapPool.new failed: ${e}" },
+    }
+    let t_pool_cold: u64 = std.sys.Clock.now()
+    let pool_ok: Vec<bool> = std.tasks.for_n_bounded(inbox_uids.len(), 4u64) { idx =>
+        let br: BodyResponse = fetch_body_pooled(pool, tmp_dir, "", "INBOX", inbox_uids[idx], FetchBodyOptions { peek_only: true, force_refresh: true })
+        br.ok && !br.body.contains("<style") && !br.body.contains("<script")
+    }
+    let pool_cold_ms: u64 = (std.sys.Clock.now() - t_pool_cold) / 1_000_000u64
+    let idle_after: u64 = pool.idle_count()
+    for i in 0..pool_ok.len() {
+        if !pool_ok[i] {
+            pool.close()
+            return .Err { error: "Concurrent pooled fetch_body failed for index ${i}" }
+        }
+    }
+    // Warm pooled reuse timing (NOOP + UID FETCH over existing idle session)
+    let t_pool_warm: u64 = std.sys.Clock.now()
+    let warm_br: BodyResponse = fetch_body_pooled(pool, tmp_dir, "", "INBOX", first_uid, FetchBodyOptions { peek_only: true, force_refresh: true })
+    let pool_warm_ms: u64 = (std.sys.Clock.now() - t_pool_warm) / 1_000_000u64
+    pool.close()
+    if !warm_br.ok { return .Err { error: "Warm pooled fetch_body failed: ${warm_br.error}" } }
+    if idle_after == 0u64 { return .Err { error: "Expected pool.idle_count() >= 1 after concurrent fetches" } }
+    let _ = dbg("LIVE_4_POOL_OK workers=${inbox_uids.len()} cold_ms=${pool_cold_ms} warm_ms=${pool_warm_ms} idle_after=${idle_after}")
+
+    // 5) load_page pagination
+    if oldest_uid > 1u64 {
+        let pg: PageResponse = load_page(tmp_dir, "", "INBOX", oldest_uid, 5u64)
+        if !pg.ok { return .Err { error: "load_page failed: ${pg.error}" } }
+        for i in 0..pg.emails.len() {
+            if pg.emails[i].uid >= oldest_uid {
+                return .Err { error: "load_page returned UID >= oldest_uid" }
+            }
+        }
+        let _ = dbg("LIVE_5_PAGE_OK count=${pg.emails.len()} next_oldest=${pg.oldest_uid} has_more=${pg.has_more}")
+    }
+
+    // 6) login_account (valid + invalid password) + remove_account
+    let bad_login: LoginResponse = login_account(tmp_dir, LoginPayload {
+        host: acct.host.clone(),
+        imap_port: acct.imap_port.to_u64(),
+        smtp_port: acct.smtp_port.to_u64(),
+        username: acct.username.clone(),
+        password: "definitely-wrong-password-12345",
+        name: "Bad Test",
+    })
+    if bad_login.ok { return .Err { error: "login_account unexpectedly accepted wrong password" } }
+    let good_login: LoginResponse = login_account(tmp_dir, LoginPayload {
+        host: acct.host.clone(),
+        imap_port: acct.imap_port.to_u64(),
+        smtp_port: acct.smtp_port.to_u64(),
+        username: acct.username.clone(),
+        password: acct.password.clone(),
+        name: "Live Test",
+    })
+    if !good_login.ok { return .Err { error: "login_account failed with valid creds: ${good_login.error}" } }
+    let rm_res: FlagResponse = remove_account(tmp_dir, acct.username)
+    if !rm_res.ok { return .Err { error: "remove_account failed: ${rm_res.error}" } }
+    let _ = dbg("LIVE_6_LOGIN_REMOVE_OK")
+
+    // 7) smtp_verify_auth via BOTH Pure-Blood TLS 1.3 and Windows Schannel fallback (no email sent)
+    match smtp_verify_auth(acct.host, acct.smtp_port, acct.username, acct.password, 20_000u32, blood_tls.TlsMode.PureOnly) {
+        .Ok(bname) => { let _ = dbg("LIVE_7_SMTP_PURE_AUTH_OK backend=${bname}") },
+        .Err(e) => return .Err { error: "SMTP PureOnly auth failed: ${e}" },
+    }
+    match smtp_verify_auth(acct.host, acct.smtp_port, acct.username, acct.password, 20_000u32, blood_tls.TlsMode.FallbackOnly) {
+        .Ok(bname) => { let _ = dbg("LIVE_7_SMTP_SCHANNEL_AUTH_OK backend=${bname}") },
+        .Err(e) => return .Err { error: "SMTP Schannel auth failed: ${e}" },
+    }
+    .Ok { value: () }
+}
+
+test "live mail end-to-end suite when BLOOD_MAIL_LIVE_ENV is set" {
+    assert(map_folder_key("INBOX") == "inbox")
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, blood_tls.WinSchannel } {
+        let env_opt: Option<str> = std.sys.Env.var("BLOOD_MAIL_LIVE_ENV")
+        if env_opt is .Some(env_path) {
+            if env_path.len() > 0u64 {
+                let td = match (try std.r#test.TempDir.with_prefix("bmail_live_")) {
+                    .Ok(t) => move t,
+                    .Err(_) => { assert(false); return },
+                }
+                let res = run_live_suite(td.path(), env_path)
+                let _ = try td.close()
+                match res {
+                    .Ok(_) => assert(true),
+                    .Err(e) => {
+                        let _ = dbg("LIVE_ERR: ${e}")
+                        assert(false)
+                    },
+                }
+            }
+        }
+    }
+}

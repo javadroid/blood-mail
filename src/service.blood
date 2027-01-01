@@ -1,0 +1,1089 @@
+/// High-level pure-Blood mail operations (drop-in replacement for `mail-bridge.mjs`).
+/// Optimized for concurrency: supports `ImapPool` reuse, parallel folder sync, multi-account
+/// parallel sync, and single-RTT batched IMAP `UID FETCH` body prefetching.
+namespace blood_mail
+
+priv const MAIL_TIMEOUT_MS: u32 = 25_000u32
+
+priv fn fetch_headers_range(
+    mut client: ImapClient,
+    folder: str,
+    spec: str,
+    is_uid: bool,
+    default_user: str,
+) -> std.Result<Vec<MailHeader>, str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let prefix: str = if is_uid { "UID FETCH" } else { "FETCH" }
+    let cmd_str: str = "${prefix} ${spec} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE)] BODYSTRUCTURE)"
+    let rep: ImapReply = match client.cmd(cmd_str) {
+        .Ok(r) => r,
+        .Err(e) => return .Err { error: e },
+    }
+    if !rep.ok { return .Ok { value: [] } }
+    let out: Vec<MailHeader> = []
+    for i in 0..rep.lines.len() {
+        if line_to_mail_header(rep.lines[i], folder, default_user) is .Some(mh) {
+            out.push(move mh)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.uid > b.uid { Ordering.Less }
+        else if a.uid < b.uid { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    .Ok { value: move out }
+}
+
+priv fn count_flagged_uids(mut client: ImapClient) -> u64
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    match client.cmd("UID SEARCH FLAGGED") {
+        .Ok(rep) => if rep.ok { parse_search_uids(rep.lines).len() } else { 0u64 },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn discover_sync_targets(mut client: ImapClient, inbox_limit: u64) -> Vec<(str, str, u64)>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let lim_inbox: u64 = if inbox_limit == 0u64 { 25u64 } else { inbox_limit }
+    let out: Vec<(str, str, u64)> = []
+    out.push(("INBOX", "inbox", lim_inbox))
+
+    let discovered: Vec<str> = match client.cmd("LIST \"\" \"*\"") {
+        .Ok(r) => if r.ok { parse_list_folders(r.lines) } else { [] },
+        .Err(_) => [],
+    }
+
+    if discovered.len() == 0u64 {
+        out.push(("INBOX.Sent", "sent", 15u64))
+        out.push(("INBOX.Drafts", "drafts", 10u64))
+        out.push(("INBOX.Archive", "all_mail", 10u64))
+        out.push(("INBOX.spam", "spam", 10u64))
+        out.push(("INBOX.Trash", "trash", 10u64))
+        return out
+    }
+
+    let got_sent: bool = false
+    let got_drafts: bool = false
+    let got_archive: bool = false
+    let got_spam: bool = false
+    let got_trash: bool = false
+
+    for i in 0..discovered.len() {
+        let f: str = discovered[i]
+        let f_lo: str = std.text.lower(f)
+        if f_lo == "inbox" { continue }
+        let key: str = map_folder_key(f)
+        if key == "sent" && !got_sent {
+            out.push((f.clone(), "sent", 15u64))
+            got_sent = true
+        } else if key == "drafts" && !got_drafts {
+            out.push((f.clone(), "drafts", 10u64))
+            got_drafts = true
+        } else if key == "all_mail" && !got_archive {
+            out.push((f.clone(), "all_mail", 10u64))
+            got_archive = true
+        } else if key == "spam" && !got_spam {
+            out.push((f.clone(), "spam", 10u64))
+            got_spam = true
+        } else if key == "trash" && !got_trash {
+            out.push((f.clone(), "trash", 10u64))
+            got_trash = true
+        }
+    }
+    out
+}
+
+priv struct FolderSyncResult {
+    pub key: str
+    pub total: u64
+    pub unseen: u64
+    pub starred: u64
+    pub oldest_uid: u64
+    pub emails: Vec<MailHeader>
+}
+
+priv fn pipeline_status_targets(
+    mut client: ImapClient,
+    targets: Vec<(str, str, u64)>,
+) -> Vec<(str, str, u64, u64, u64)>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let cmds: Vec<str> = []
+    for i in 0..targets.len() {
+        let (folder, _, _) = targets[i]
+        cmds.push("STATUS ${escape_imap_str(folder)} (MESSAGES UNSEEN)")
+    }
+    let out: Vec<(str, str, u64, u64, u64)> = []
+    match client.cmd_batch(cmds) {
+        .Ok(reps) => {
+            for i in 0..targets.len() {
+                let (folder, key, lim) = targets[i]
+                if i < reps.len() && reps[i].ok {
+                    let (msgs, unseen) = parse_status_counts(reps[i].lines)
+                    out.push((folder.clone(), key.clone(), lim, msgs, unseen))
+                } else {
+                    out.push((folder.clone(), key.clone(), lim, 0u64, 0u64))
+                }
+            }
+        },
+        .Err(_) => {
+            for i in 0..targets.len() {
+                let (folder, key, lim) = targets[i]
+                out.push((folder.clone(), key.clone(), lim, 0u64, 0u64))
+            }
+        },
+    }
+    out
+}
+
+priv fn sync_one_folder_known(
+    mut client: ImapClient,
+    acct_user: str,
+    folder: str,
+    key: str,
+    lim: u64,
+    msgs: u64,
+    unseen: u64,
+) -> FolderSyncResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    if msgs == 0u64 {
+        return FolderSyncResult { key: key.clone(), total: 0u64, unseen, starred: 0u64, oldest_uid: 0u64, emails: [] }
+    }
+    let ex_rep = match client.cmd("EXAMINE ${escape_imap_str(folder)}") {
+        .Ok(r) => r,
+        .Err(_) => return FolderSyncResult { key: key.clone(), total: msgs, unseen, starred: 0u64, oldest_uid: 0u64, emails: [] },
+    }
+    if !ex_rep.ok {
+        return FolderSyncResult { key: key.clone(), total: msgs, unseen, starred: 0u64, oldest_uid: 0u64, emails: [] }
+    }
+    let starred: u64 = if key == "inbox" || key == "sent" || key == "all_mail" {
+        count_flagged_uids(mut client)
+    } else {
+        0u64
+    }
+    let start: u64 = if msgs >= lim { msgs - lim + 1u64 } else { 1u64 }
+    let spec: str = "${start}:${msgs}"
+    let list: Vec<MailHeader> = match fetch_headers_range(mut client, folder, spec, false, acct_user) {
+        .Ok(l) => l,
+        .Err(_) => [],
+    }
+    let oldest_uid: u64 = if key == "inbox" && list.len() > 0u64 { list[list.len() - 1u64].uid } else { 0u64 }
+    FolderSyncResult { key: key.clone(), total: msgs, unseen, starred, oldest_uid, emails: move list }
+}
+
+priv fn aggregate_folder_results(acct: AccountConfig, results: Vec<FolderSyncResult>) -> SyncResponse {
+    let inbox_total: u64 = 0u64
+    let inbox_unseen: u64 = 0u64
+    let sent_total: u64 = 0u64
+    let drafts_total: u64 = 0u64
+    let archive_total: u64 = 0u64
+    let starred_total: u64 = 0u64
+    let spam_total: u64 = 0u64
+    let trash_total: u64 = 0u64
+    let oldest_inbox_uid: u64 = 0u64
+    let fetched_inbox_count: u64 = 0u64
+    let all_emails: Vec<MailHeader> = []
+
+    for i in 0..results.len() {
+        let fr = results[i]
+        if fr.key == "inbox" {
+            inbox_total = fr.total
+            inbox_unseen = fr.unseen
+            oldest_inbox_uid = fr.oldest_uid
+            fetched_inbox_count = fr.emails.len()
+        } else if fr.key == "sent" { sent_total = fr.total }
+        else if fr.key == "drafts" { drafts_total = fr.total }
+        else if fr.key == "all_mail" { archive_total = fr.total }
+        else if fr.key == "spam" { spam_total = fr.total }
+        else if fr.key == "trash" { trash_total = fr.total }
+        starred_total += fr.starred
+        for j in 0..fr.emails.len() {
+            all_emails.push(fr.emails[j].clone())
+        }
+    }
+
+    SyncResponse {
+        ok: true,
+        error: "",
+        account_email: acct.username.clone(),
+        host: acct.host.clone(),
+        inbox_total,
+        inbox_unseen,
+        sent_total,
+        drafts_total,
+        archive_total,
+        starred_total,
+        spam_total,
+        trash_total,
+        oldest_inbox_uid,
+        has_more_inbox: inbox_total > fetched_inbox_count && oldest_inbox_uid > 1u64,
+        emails: move all_emails,
+    }
+}
+
+priv fn sync_account_open(mut client: ImapClient, acct: AccountConfig, inbox_limit: u64) -> SyncResponse
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    match client.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") {
+        .Ok(r) => if !r.ok { return empty_sync_err("IMAP login failed: ${r.status_line}") },
+        .Err(e) => return empty_sync_err(e),
+    }
+    let targets: Vec<(str, str, u64)> = discover_sync_targets(mut client, inbox_limit)
+    let statused: Vec<(str, str, u64, u64, u64)> = pipeline_status_targets(mut client, targets)
+    let results: Vec<FolderSyncResult> = []
+    for i in 0..statused.len() {
+        let (folder, key, lim, msgs, unseen) = statused[i]
+        results.push(sync_one_folder_known(mut client, acct.username, folder, key, lim, msgs, unseen))
+    }
+    aggregate_folder_results(acct, results)
+}
+
+pub fn sync_account(app_dir: str, requested_email: str, inbox_limit: u64) -> SyncResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return empty_sync_err("No email account configured"),
+    }
+    let client: ImapClient = match ImapClient.connect(acct.host, acct.imap_port, MAIL_TIMEOUT_MS) {
+        .Ok(c) => move c,
+        .Err(e) => return empty_sync_err(e),
+    }
+    let email_copy: str = acct.username.clone()
+    let res: SyncResponse = sync_account_open(mut client, acct, inbox_limit)
+    client.close()
+    if res.ok {
+        let _ = write_atomic_json(app_dir, headers_cache_path(app_dir, email_copy), std.json.encode(res))
+    }
+    res
+}
+
+/// Concurrent folder sync: loads OS trust roots once, discovers folders, and fetches them
+/// in parallel across bounded `std.tasks` workers (clamped `1..=4`).
+pub fn sync_account_concurrent(app_dir: str, requested_email: str, opts: SyncOptions) -> SyncResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return empty_sync_err("No email account configured"),
+    }
+    let conn: blood_tls.TlsConnector = match blood_tls.TlsConnector.new(opts.tls_mode, MAIL_TIMEOUT_MS) {
+        .Ok(c) => c,
+        .Err(e) => return empty_sync_err(e),
+    }
+    let res: SyncResponse = sync_account_with_connector(conn, acct, opts)
+    if res.ok {
+        let _ = write_atomic_json(app_dir, headers_cache_path(app_dir, res.account_email), std.json.encode(res))
+    }
+    res
+}
+
+priv fn sync_account_with_connector(conn: blood_tls.TlsConnector, acct: AccountConfig, opts: SyncOptions) -> SyncResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, tls.Tls, blood_tls.WinSchannel }
+{
+    // Discover folders using one connection, which also handles INBOX immediately
+    let client: ImapClient = match ImapClient.connect_with_connector(conn, acct.host, acct.imap_port) {
+        .Ok(c) => move c,
+        .Err(e) => return empty_sync_err(e),
+    }
+    match client.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") {
+        .Ok(r) => if !r.ok {
+            client.close()
+            return empty_sync_err("IMAP login failed: ${r.status_line}")
+        },
+        .Err(e) => {
+            client.close()
+            return empty_sync_err(e)
+        },
+    }
+    let targets: Vec<(str, str, u64)> = discover_sync_targets(mut client, opts.inbox_limit)
+    // Pipeline ALL `STATUS` commands in 1 single RTT before deciding which folders need workers!
+    let statused: Vec<(str, str, u64, u64, u64)> = pipeline_status_targets(mut client, targets)
+    let non_empty: Vec<(str, str, u64, u64, u64)> = []
+    let empty_results: Vec<FolderSyncResult> = []
+    for i in 0..statused.len() {
+        let (folder, key, lim, msgs, unseen) = statused[i]
+        if msgs > 0u64 {
+            non_empty.push((folder.clone(), key.clone(), lim, msgs, unseen))
+        } else {
+            empty_results.push(FolderSyncResult { key: key.clone(), total: 0u64, unseen, starred: 0u64, oldest_uid: 0u64, emails: [] })
+        }
+    }
+
+    let conc_raw: u64 = if opts.max_concurrency == 0u64 { 1u64 } else { opts.max_concurrency }
+    let conc: u64 = if conc_raw > 4u64 { 4u64 } else { conc_raw }
+
+    if conc <= 1u64 || non_empty.len() <= 1u64 {
+        let results: Vec<FolderSyncResult> = empty_results
+        for i in 0..non_empty.len() {
+            let (folder, key, lim, msgs, unseen) = non_empty[i]
+            results.push(sync_one_folder_known(mut client, acct.username, folder, key, lim, msgs, unseen))
+        }
+        client.close()
+        return aggregate_folder_results(acct, results)
+    }
+
+    // Only open secondary connections for NON-EMPTY folders, overlapping them with non_empty[0]!
+    let (primary_folder, primary_key, primary_lim, primary_msgs, primary_unseen) = non_empty[0]
+    let host_c: str = acct.host.clone()
+    let port_c: u16 = acct.imap_port
+    let user_c: str = acct.username.clone()
+    let pass_c: str = acct.password.clone()
+    let sec_n: u64 = non_empty.len() - 1u64
+
+    let (primary_res, sec_results): (FolderSyncResult, Vec<FolderSyncResult>) = scope {
+        let sec_task = fork {
+            std.tasks.for_n_bounded(sec_n, conc) { sidx =>
+                let (folder, key, lim, msgs, unseen) = non_empty[sidx + 1u64]
+                match ImapClient.connect_with_connector(conn, host_c, port_c) {
+                    .Ok(fc) => {
+                        let lr = fc.cmd("LOGIN ${escape_imap_str(user_c)} ${escape_imap_str(pass_c)}")
+                        let ok: bool = match lr { .Ok(r) => r.ok, .Err(_) => false }
+                        let fr = if ok {
+                            sync_one_folder_known(mut fc, user_c, folder, key, lim, msgs, unseen)
+                        } else {
+                            FolderSyncResult { key: key.clone(), total: msgs, unseen, starred: 0u64, oldest_uid: 0u64, emails: [] }
+                        }
+                        fc.close()
+                        fr
+                    },
+                    .Err(_) => FolderSyncResult { key: key.clone(), total: msgs, unseen, starred: 0u64, oldest_uid: 0u64, emails: [] },
+                }
+            }
+        }
+        let p_res: FolderSyncResult = sync_one_folder_known(mut client, acct.username, primary_folder, primary_key, primary_lim, primary_msgs, primary_unseen)
+        let s_res: Vec<FolderSyncResult> = std.tasks.Task.join_ok(move sec_task)
+        (p_res, s_res)
+    }
+    client.close()
+    let results: Vec<FolderSyncResult> = empty_results
+    results.push(primary_res)
+    for i in 0..sec_results.len() {
+        results.push(sec_results[i].clone())
+    }
+    aggregate_folder_results(acct, results)
+}
+
+/// Syncs multiple configured accounts concurrently, sharing a single preloaded `TlsConnector`.
+pub fn sync_accounts_parallel(app_dir: str, emails: Vec<str>, opts: SyncOptions) -> Vec<SyncResponse>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, blood_tls.WinSchannel }
+{
+    if emails.len() == 0u64 { return [] }
+    let conn: blood_tls.TlsConnector = match blood_tls.TlsConnector.new(opts.tls_mode, MAIL_TIMEOUT_MS) {
+        .Ok(c) => c,
+        .Err(e) => {
+            let out: Vec<SyncResponse> = []
+            for _ in 0..emails.len() { out.push(empty_sync_err(e)) }
+            return out
+        },
+    }
+    let conc_raw: u64 = if opts.max_concurrency == 0u64 { 1u64 } else { opts.max_concurrency }
+    let conc: u64 = if conc_raw > 8u64 { 8u64 } else { conc_raw }
+    let single_opts: SyncOptions = SyncOptions { inbox_limit: opts.inbox_limit, max_concurrency: 1u64, tls_mode: opts.tls_mode }
+    std.tasks.for_n_bounded(emails.len(), conc) { idx =>
+        match resolve_account(app_dir, emails[idx]) {
+            .Some(acct) => {
+                let res = sync_account_with_connector(conn, acct, single_opts)
+                if res.ok {
+                    let _ = write_atomic_json(app_dir, headers_cache_path(app_dir, res.account_email), std.json.encode(res))
+                }
+                res
+            },
+            .None => empty_sync_err("Account not found"),
+        }
+    }
+}
+
+priv fn load_page_authed(mut client: ImapClient, acct: AccountConfig, folder: str, before_uid: u64, limit: u64) -> (bool, PageResponse)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    match client.cmd("EXAMINE ${escape_imap_str(folder)}") {
+        .Ok(r) => if !r.ok { return (true, empty_page_err(folder, "IMAP examine failed")) },
+        .Err(e) => return (false, empty_page_err(folder, e)),
+    }
+    let sr = match client.cmd("UID SEARCH UID 1:${before_uid - 1u64}") {
+        .Ok(r) => r,
+        .Err(e) => return (false, empty_page_err(folder, e)),
+    }
+    let uids: Vec<u64> = parse_search_uids(sr.lines)
+    let lim: u64 = if limit == 0u64 { 25u64 } else { limit }
+    let start: u64 = if uids.len() > lim { uids.len() - lim } else { 0u64 }
+    let has_more: bool = start > 0u64
+    let csv: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lim * 8u64)
+    for i in start..uids.len() {
+        if i > start { csv.push_byte(44u8) }
+        csv.push_u64(uids[i])
+    }
+    if csv.len() == 0u64 {
+        return (true, PageResponse { ok: true, error: "", account_email: acct.username.clone(), folder: folder.clone(), oldest_uid: 0u64, has_more: false, emails: [] })
+    }
+    let csv_str: str = std.bytes.Bytes.into_str_lossy(move csv)
+    match fetch_headers_range(mut client, folder, csv_str, true, acct.username) {
+        .Ok(list) => {
+            let oldest: u64 = if list.len() > 0u64 { list[list.len() - 1u64].uid } else { 0u64 }
+            (true, PageResponse { ok: true, error: "", account_email: acct.username.clone(), folder: folder.clone(), oldest_uid: oldest, has_more: has_more && oldest > 1u64, emails: move list })
+        },
+        .Err(e) => (false, empty_page_err(folder, e)),
+    }
+}
+
+pub fn load_page(app_dir: str, requested_email: str, folder: str, before_uid: u64, limit: u64) -> PageResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    if before_uid <= 1u64 {
+        return PageResponse { ok: true, error: "", account_email: requested_email.clone(), folder: folder.clone(), oldest_uid: 0u64, has_more: false, emails: [] }
+    }
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return empty_page_err(folder, "No email account configured"),
+    }
+    let client: ImapClient = match ImapClient.connect(acct.host, acct.imap_port, MAIL_TIMEOUT_MS) {
+        .Ok(c) => move c,
+        .Err(e) => return empty_page_err(folder, e),
+    }
+    let res: PageResponse = match client.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") {
+        .Ok(r) => if r.ok {
+            let (_, pr) = load_page_authed(mut client, acct, folder, before_uid, limit)
+            pr
+        } else {
+            empty_page_err(folder, "IMAP login failed")
+        },
+        .Err(e) => empty_page_err(folder, e),
+    }
+    client.close()
+    res
+}
+
+pub fn load_page_pooled(pool: ImapPool, app_dir: str, requested_email: str, folder: str, before_uid: u64, limit: u64) -> PageResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, blood_tls.WinSchannel }
+{
+    if before_uid <= 1u64 {
+        return PageResponse { ok: true, error: "", account_email: requested_email.clone(), folder: folder.clone(), oldest_uid: 0u64, has_more: false, emails: [] }
+    }
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return empty_page_err(folder, "No email account configured"),
+    }
+    let client: ImapClient = match pool.acquire(acct) {
+        .Ok(c) => move c,
+        .Err(e) => return empty_page_err(folder, e),
+    }
+    let (healthy, res) = load_page_authed(mut client, acct, folder, before_uid, limit)
+    if healthy {
+        pool.release(acct, move client)
+    } else {
+        client.close()
+    }
+    res
+}
+
+priv fn fetch_single_body_open(mut client: ImapClient, uid: u64, peek_only: bool) -> std.Result<(str, Vec<MailAttachment>), str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let rep: ImapReply = match client.cmd("UID FETCH ${uid} (BODY.PEEK[])") {
+        .Ok(r) => r,
+        .Err(e) => return .Err { error: e },
+    }
+    if !rep.ok { return .Err { error: "IMAP body fetch failed" } }
+    let raw: str = ""
+    for i in 0..rep.lines.len() {
+        if rep.lines[i].literals.len() > 0u64 {
+            raw = rep.lines[i].literals[0].clone()
+            break
+        }
+    }
+    if !peek_only {
+        let _ = client.cmd("UID STORE ${uid} +FLAGS.SILENT (\\Seen)")
+    }
+    .Ok { value: parse_full_mime(raw) }
+}
+
+priv fn fetch_body_authed(mut client: ImapClient, acct: AccountConfig, folder: str, uid: u64, peek_only: bool) -> (bool, BodyResponse)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let sel_cmd: str = if peek_only { "EXAMINE" } else { "SELECT" }
+    match client.cmd("${sel_cmd} ${escape_imap_str(folder)}") {
+        .Ok(r) => if !r.ok { return (true, empty_body_err(folder, uid, "IMAP open folder failed")) },
+        .Err(e) => return (false, empty_body_err(folder, uid, e)),
+    }
+    match fetch_single_body_open(mut client, uid, peek_only) {
+        .Ok((body_txt, atts)) => (true, BodyResponse { ok: true, error: "", account_email: acct.username.clone(), uid, folder: folder.clone(), body: body_txt, attachments: move atts }),
+        .Err(e) => (false, empty_body_err(folder, uid, e)),
+    }
+}
+
+pub fn fetch_body(app_dir: str, requested_email: str, folder: str, uid: u64, opts: FetchBodyOptions) -> BodyResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return empty_body_err(folder, uid, "No email account configured"),
+    }
+    if !opts.force_refresh {
+        if load_cached_body(app_dir, acct.username, folder, uid) is .Some(cached) {
+            return BodyResponse {
+                ok: true,
+                error: "",
+                account_email: acct.username,
+                uid: cached.uid,
+                folder: cached.folder,
+                body: cached.body,
+                attachments: move cached.attachments,
+            }
+        }
+    }
+    let client: ImapClient = match ImapClient.connect(acct.host, acct.imap_port, MAIL_TIMEOUT_MS) {
+        .Ok(c) => move c,
+        .Err(e) => return empty_body_err(folder, uid, e),
+    }
+    let res: BodyResponse = match client.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") {
+        .Ok(r) => if r.ok {
+            let (_, br) = fetch_body_authed(mut client, acct, folder, uid, opts.peek_only)
+            br
+        } else {
+            empty_body_err(folder, uid, "IMAP login failed")
+        },
+        .Err(e) => empty_body_err(folder, uid, e),
+    }
+    client.close()
+    if res.ok {
+        save_cached_body(app_dir, res)
+    }
+    res
+}
+
+pub fn fetch_body_pooled(pool: ImapPool, app_dir: str, requested_email: str, folder: str, uid: u64, opts: FetchBodyOptions) -> BodyResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return empty_body_err(folder, uid, "No email account configured"),
+    }
+    if !opts.force_refresh {
+        if load_cached_body(app_dir, acct.username, folder, uid) is .Some(cached) {
+            return BodyResponse {
+                ok: true,
+                error: "",
+                account_email: acct.username,
+                uid: cached.uid,
+                folder: cached.folder,
+                body: cached.body,
+                attachments: move cached.attachments,
+            }
+        }
+    }
+    let client: ImapClient = match pool.acquire(acct) {
+        .Ok(c) => move c,
+        .Err(e) => return empty_body_err(folder, uid, e),
+    }
+    let (healthy, res) = fetch_body_authed(mut client, acct, folder, uid, opts.peek_only)
+    if healthy {
+        pool.release(acct, move client)
+    } else {
+        client.close()
+    }
+    if res.ok {
+        save_cached_body(app_dir, res)
+    }
+    res
+}
+
+/// Single-RTT batched IMAP `UID FETCH <u1>,<u2>,... (UID BODY.PEEK[])` body prefetch!
+priv fn prefetch_bodies_batched_authed(mut client: ImapClient, acct: AccountConfig, folder: str, missing: Vec<u64>) -> (bool, Vec<BodyResponse>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    let fetched: Vec<BodyResponse> = []
+    if missing.len() == 0u64 { return (true, fetched) }
+    match client.cmd("EXAMINE ${escape_imap_str(folder)}") {
+        .Ok(ex) => if !ex.ok { return (true, fetched) },
+        .Err(_) => return (false, fetched),
+    }
+    let csv: std.bytes.Bytes = std.bytes.Bytes.with_capacity(missing.len() * 8u64)
+    for i in 0..missing.len() {
+        if i > 0u64 { csv.push_byte(44u8) }
+        csv.push_u64(missing[i])
+    }
+    let csv_str: str = std.bytes.Bytes.into_str_lossy(move csv)
+    let rep: ImapReply = match client.cmd("UID FETCH ${csv_str} (UID BODY.PEEK[])") {
+        .Ok(r) => r,
+        .Err(_) => return (false, fetched),
+    }
+    if !rep.ok { return (true, fetched) }
+    for i in 0..rep.lines.len() {
+        let ln = rep.lines[i]
+        if ln.literals.len() == 0u64 { continue }
+        let uid: u64 = parse_u64_after(ln.head, "UID ")
+        if uid == 0u64 { continue }
+        let (body_txt, atts) = parse_full_mime(ln.literals[0])
+        if body_txt.len() > 0u64 {
+            fetched.push(BodyResponse {
+                ok: true,
+                error: "",
+                account_email: acct.username.clone(),
+                uid,
+                folder: folder.clone(),
+                body: body_txt,
+                attachments: move atts,
+            })
+        }
+    }
+    (true, fetched)
+}
+
+priv fn collect_prefetch_hits(req: PrefetchRequest, acct_email: str) -> (Vec<BodyResponse>, Vec<u64>)
+    needs { std.sys.Fs }
+{
+    let items: Vec<BodyResponse> = []
+    let missing: Vec<u64> = []
+    let parts: Vec<str> = req.uids_csv.split(",")
+    for i in 0..parts.len() {
+        if missing.len() + items.len() >= 8u64 { break }
+        let tok: str = parts[i].trim().clone()
+        if tok.len() == 0u64 { continue }
+        let uid_opt: Option<u64> = try std.num.parse_u64(tok)
+        if uid_opt is .Some(uid) {
+            if uid == 0u64 { continue }
+            if load_cached_body(req.app_dir, acct_email, req.folder, uid) is .Some(c) {
+                items.push(BodyResponse {
+                    ok: true,
+                    error: "",
+                    account_email: acct_email.clone(),
+                    uid: c.uid,
+                    folder: c.folder,
+                    body: c.body,
+                    attachments: move c.attachments,
+                })
+            } else {
+                missing.push(uid)
+            }
+        }
+    }
+    (items, missing)
+}
+
+pub fn prefetch_bodies(req: PrefetchRequest) -> PrefetchResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(req.app_dir, req.account_email) {
+        .Some(a) => a,
+        .None => return PrefetchResponse { ok: false, error: "No account", account_email: req.account_email.clone(), items: [] },
+    }
+    let (items, missing) = collect_prefetch_hits(req, acct.username)
+    if missing.len() == 0u64 {
+        return PrefetchResponse { ok: true, error: "", account_email: acct.username, items: move items }
+    }
+    let client: ImapClient = match ImapClient.connect(acct.host, acct.imap_port, MAIL_TIMEOUT_MS) {
+        .Ok(c) => move c,
+        .Err(_) => return PrefetchResponse { ok: true, error: "", account_email: acct.username, items: move items },
+    }
+    let email_copy: str = acct.username.clone()
+    let fetched: Vec<BodyResponse> = match client.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") {
+        .Ok(lr) => if lr.ok {
+            let (_, list) = prefetch_bodies_batched_authed(mut client, acct, req.folder, missing)
+            list
+        } else { [] },
+        .Err(_) => [],
+    }
+    client.close()
+    for i in 0..fetched.len() {
+        save_cached_body(req.app_dir, fetched[i])
+        items.push(fetched[i].clone())
+    }
+    PrefetchResponse { ok: true, error: "", account_email: email_copy, items: move items }
+}
+
+pub fn prefetch_bodies_pooled(pool: ImapPool, req: PrefetchRequest) -> PrefetchResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(req.app_dir, req.account_email) {
+        .Some(a) => a,
+        .None => return PrefetchResponse { ok: false, error: "No account", account_email: req.account_email.clone(), items: [] },
+    }
+    let (items, missing) = collect_prefetch_hits(req, acct.username)
+    if missing.len() == 0u64 {
+        return PrefetchResponse { ok: true, error: "", account_email: acct.username, items: move items }
+    }
+    let client: ImapClient = match pool.acquire(acct) {
+        .Ok(c) => move c,
+        .Err(_) => return PrefetchResponse { ok: true, error: "", account_email: acct.username, items: move items },
+    }
+    let email_copy: str = acct.username.clone()
+    let (healthy, fetched) = prefetch_bodies_batched_authed(mut client, acct, req.folder, missing)
+    if healthy {
+        pool.release(acct, move client)
+    } else {
+        client.close()
+    }
+    for i in 0..fetched.len() {
+        save_cached_body(req.app_dir, fetched[i])
+        items.push(fetched[i].clone())
+    }
+    PrefetchResponse { ok: true, error: "", account_email: email_copy, items: move items }
+}
+
+priv fn update_flag_authed(mut client: ImapClient, folder: str, uid: u64, op: str) -> (bool, FlagResponse)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls, blood_tls.WinSchannel }
+{
+    match client.cmd("SELECT ${escape_imap_str(folder)}") {
+        .Ok(r) => if !r.ok { return (true, FlagResponse { ok: false, error: "IMAP select failed" }) },
+        .Err(e) => return (false, FlagResponse { ok: false, error: e }),
+    }
+    if op == "star" {
+        match client.cmd("UID STORE ${uid} +FLAGS.SILENT (\\Flagged)") {
+            .Ok(r) => (true, FlagResponse { ok: r.ok, error: if r.ok { "" } else { r.status_line } }),
+            .Err(e) => (false, FlagResponse { ok: false, error: e }),
+        }
+    } else if op == "unstar" {
+        match client.cmd("UID STORE ${uid} -FLAGS.SILENT (\\Flagged)") {
+            .Ok(r) => (true, FlagResponse { ok: r.ok, error: if r.ok { "" } else { r.status_line } }),
+            .Err(e) => (false, FlagResponse { ok: false, error: e }),
+        }
+    } else if op == "purge" {
+        let _ = client.cmd("UID STORE ${uid} +FLAGS.SILENT (\\Deleted)")
+        match client.cmd("EXPUNGE") {
+            .Ok(r) => (true, FlagResponse { ok: r.ok, error: if r.ok { "" } else { r.status_line } }),
+            .Err(e) => (false, FlagResponse { ok: false, error: e }),
+        }
+    } else if op == "archive" || op == "trash" {
+        let dest: str = if op == "archive" { "INBOX.Archive" } else { "INBOX.Trash" }
+        match client.cmd("UID MOVE ${uid} ${escape_imap_str(dest)}") {
+            .Ok(r) => if r.ok {
+                (true, FlagResponse { ok: true, error: "" })
+            } else {
+                match client.cmd("UID COPY ${uid} ${escape_imap_str(dest)}") {
+                    .Ok(cp) => if !cp.ok {
+                        (true, FlagResponse { ok: false, error: cp.status_line })
+                    } else {
+                        let _ = client.cmd("UID STORE ${uid} +FLAGS.SILENT (\\Deleted)")
+                        let _ = client.cmd("EXPUNGE")
+                        (true, FlagResponse { ok: true, error: "" })
+                    },
+                    .Err(e) => (false, FlagResponse { ok: false, error: e }),
+                }
+            },
+            .Err(e) => (false, FlagResponse { ok: false, error: e }),
+        }
+    } else {
+        (true, FlagResponse { ok: false, error: "Unknown flag op: ${op}" })
+    }
+}
+
+pub fn update_flag(app_dir: str, requested_email: str, folder: str, uid: u64, op: str) -> FlagResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return FlagResponse { ok: false, error: "No email account configured" },
+    }
+    let client: ImapClient = match ImapClient.connect(acct.host, acct.imap_port, MAIL_TIMEOUT_MS) {
+        .Ok(c) => move c,
+        .Err(e) => return FlagResponse { ok: false, error: e },
+    }
+    let res: FlagResponse = match client.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") {
+        .Ok(r) => if r.ok {
+            let (_, fr) = update_flag_authed(mut client, folder, uid, op)
+            fr
+        } else {
+            FlagResponse { ok: false, error: "IMAP login failed" }
+        },
+        .Err(e) => FlagResponse { ok: false, error: e },
+    }
+    client.close()
+    res
+}
+
+pub fn update_flag_pooled(pool: ImapPool, app_dir: str, requested_email: str, folder: str, uid: u64, op: str) -> FlagResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return FlagResponse { ok: false, error: "No email account configured" },
+    }
+    let client: ImapClient = match pool.acquire(acct) {
+        .Ok(c) => move c,
+        .Err(e) => return FlagResponse { ok: false, error: e },
+    }
+    let (healthy, res) = update_flag_authed(mut client, folder, uid, op)
+    if healthy {
+        pool.release(acct, move client)
+    } else {
+        client.close()
+    }
+    res
+}
+
+pub fn send_mail(app_dir: str, requested_email: str, payload: SendPayload) -> FlagResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let acct: AccountConfig = match resolve_account(app_dir, requested_email) {
+        .Some(a) => a,
+        .None => return FlagResponse { ok: false, error: "No email account configured" },
+    }
+    let from_addr: str = if payload.from.trim().len() > 0u64 { payload.from.trim().clone() } else { acct.username.clone() }
+    let rcpts: Vec<str> = []
+    let t1: Vec<str> = split_addresses(payload.to)
+    let t2: Vec<str> = split_addresses(payload.cc)
+    let t3: Vec<str> = split_addresses(payload.bcc)
+    for i in 0..t1.len() { rcpts.push(t1[i].clone()) }
+    for i in 0..t2.len() { rcpts.push(t2[i].clone()) }
+    for i in 0..t3.len() { rcpts.push(t3[i].clone()) }
+    if rcpts.len() == 0u64 {
+        return FlagResponse { ok: false, error: "No valid recipient email address" }
+    }
+
+    let nonce: u64 = std.sys.Clock.now()
+    let raw_msg: str = build_rfc822_message(Rfc822Message {
+        from_addr: from_addr.clone(),
+        to_addr: payload.to.clone(),
+        cc_addr: payload.cc.clone(),
+        subject: payload.subject.clone(),
+        body: payload.body.clone(),
+        attachment_paths: payload.attachment_paths.clone(),
+        nonce,
+    })
+
+    match smtp_send(acct.host, acct.smtp_port, acct.username, acct.password, from_addr, rcpts, raw_msg, MAIL_TIMEOUT_MS) {
+        .Ok(_) => (),
+        .Err(e) => return FlagResponse { ok: false, error: e },
+    }
+
+    // Best-effort APPEND to INBOX.Sent (falling back to Sent)
+    if ImapClient.connect(acct.host, acct.imap_port, MAIL_TIMEOUT_MS) is .Ok(client) {
+        if client.cmd("LOGIN ${escape_imap_str(acct.username)} ${escape_imap_str(acct.password)}") is .Ok(lr) {
+            if lr.ok {
+                let raw_bytes: [u8] = raw_msg
+                let appended: bool = match client.append_raw("INBOX.Sent", raw_bytes) {
+                    .Ok(ok) => ok,
+                    .Err(_) => false,
+                }
+                if !appended {
+                    let _ = client.append_raw("Sent", raw_bytes)
+                }
+            }
+        }
+        client.close()
+    }
+    FlagResponse { ok: true, error: "" }
+}
+
+pub fn login_account(app_dir: str, payload: LoginPayload) -> LoginResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let host: str = payload.host.trim().clone()
+    let username: str = payload.username.trim().clone()
+    let password: str = payload.password.clone()
+    if host.len() == 0u64 || username.len() == 0u64 || password.len() == 0u64 {
+        return LoginResponse { ok: false, error: "Host, email, and password are required" }
+    }
+    let ip: u16 = if payload.imap_port > 0u64 && payload.imap_port <= 65535u64 { payload.imap_port.to_u16() } else { 993u16 }
+    let sp: u64 = if payload.smtp_port > 0u64 && payload.smtp_port <= 65535u64 { payload.smtp_port } else { 465u64 }
+    let client: ImapClient = match ImapClient.connect(host, ip, MAIL_TIMEOUT_MS) {
+        .Ok(c) => move c,
+        .Err(e) => return LoginResponse { ok: false, error: e },
+    }
+    let auth_ok: bool = match client.cmd("LOGIN ${escape_imap_str(username)} ${escape_imap_str(password)}") {
+        .Ok(r) => r.ok,
+        .Err(e) => {
+            client.close()
+            return LoginResponse { ok: false, error: e }
+        },
+    }
+    client.close()
+    if !auth_ok {
+        return LoginResponse { ok: false, error: "Authentication failed — check email and password" }
+    }
+
+    let u_lo: str = std.text.lower(username)
+    let saved: Vec<SavedAccountRecord> = load_saved_accounts(app_dir)
+    let next_saved: Vec<SavedAccountRecord> = []
+    for i in 0..saved.len() {
+        if std.text.lower(saved[i].username) != u_lo {
+            next_saved.push(saved[i].clone())
+        }
+    }
+    let disp_name: str = if payload.name.trim().len() > 0u64 { payload.name.trim().clone() } else { username.clone() }
+    next_saved.push(SavedAccountRecord {
+        host: host.clone(),
+        imap_port: ip.to_u64(),
+        smtp_port: sp,
+        username: username.clone(),
+        password,
+        name: disp_name.clone(),
+    })
+    save_saved_accounts(app_dir, next_saved)
+
+    let hidden: Vec<str> = load_hidden_accounts(app_dir)
+    let next_hid: Vec<str> = []
+    for i in 0..hidden.len() {
+        if std.text.lower(hidden[i]) != u_lo {
+            next_hid.push(hidden[i].clone())
+        }
+    }
+    if next_hid.len() != hidden.len() {
+        save_hidden_accounts(app_dir, next_hid)
+    }
+
+    LoginResponse {
+        ok: true,
+        error: "",
+        host,
+        username: username.clone(),
+        name: disp_name.clone(),
+        initials: make_initials(disp_name, username),
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(_) {
+        return
+    }
+}
+
+pub fn remove_account(app_dir: str, email: str) -> FlagResponse needs { std.sys.Fs } {
+    let target_lo: str = std.text.lower(email.trim().clone())
+    if target_lo.len() == 0u64 {
+        return FlagResponse { ok: false, error: "Missing account email to remove" }
+    }
+    let is_env_primary: bool = match load_env_account(app_dir) {
+        .Some(ea) => std.text.lower(ea.username) == target_lo,
+        .None => false,
+    }
+    if is_env_primary {
+        let hidden: Vec<str> = load_hidden_accounts(app_dir)
+        let already: bool = for i in 0..hidden.len() {
+            if std.text.lower(hidden[i]) == target_lo { break true }
+        } else { false }
+        if !already {
+            hidden.push(target_lo.clone())
+            save_hidden_accounts(app_dir, hidden)
+        }
+    }
+    let saved: Vec<SavedAccountRecord> = load_saved_accounts(app_dir)
+    let next_saved: Vec<SavedAccountRecord> = []
+    for i in 0..saved.len() {
+        if std.text.lower(saved[i].username) != target_lo {
+            next_saved.push(saved[i].clone())
+        }
+    }
+    let removed_saved: bool = next_saved.len() != saved.len()
+    if removed_saved {
+        save_saved_accounts(app_dir, next_saved)
+    }
+    if !is_env_primary && !removed_saved {
+        return FlagResponse { ok: false, error: "Account not found in saved accounts" }
+    }
+
+    let slug: str = account_slug(target_lo)
+    remove_file_quiet(headers_cache_path(app_dir, target_lo))
+    remove_file_quiet(drafts_cache_path(app_dir, target_lo))
+    let bd: str = bodies_dir(app_dir)
+    let prefix: str = "${slug}_"
+    if (try std.sys.Fs.list(bd)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            if entries[i].name.starts_with(prefix) {
+                remove_file_quiet("${bd}\\${entries[i].name}")
+            }
+        }
+    }
+    FlagResponse { ok: true, error: "" }
+}
+
+priv fn run_cmd_quiet(cmd: std.sys.Command) needs { std.sys.Process } {
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let _ = res
+}
+
+/// Runs the lightweight pure-Blood background mail watcher loop (replaces `mail-watcher.mjs`!).
+pub fn run_watcher_loop(app_dir: str, toast_script_path: str, app_exe_path: str)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
+{
+    let hb_path: str = "${cache_dir(app_dir)}\\ui_heartbeat.json"
+    std.time.sleep(std.time.millis(5_000i64))
+    loop {
+        let prefs: NotifyPrefs = load_notify_prefs(app_dir)
+        if !prefs.run_in_background {
+            break
+        }
+        let ui_open: bool = std.sys.Fs.exists(hb_path) ?? false
+        if !ui_open {
+            let accts: Vec<AccountConfig> = list_active_accounts(app_dir)
+            for i in 0..accts.len() {
+                let email: str = accts[i].username.clone()
+                let prev_max: u64 = match load_cached_sync(app_dir, email) {
+                    .Some(cs) => {
+                        let m: u64 = 0u64
+                        for j in 0..cs.emails.len() {
+                            if cs.emails[j].folder == "INBOX" && cs.emails[j].uid > m {
+                                m = cs.emails[j].uid
+                            }
+                        }
+                        m
+                    },
+                    .None => 0u64,
+                }
+                let res: SyncResponse = sync_account(app_dir, email, 10u64)
+                if res.ok {
+                    let cur_max: u64 = 0u64
+                    let who: str = ""
+                    let subj: str = ""
+                    for j in 0..res.emails.len() {
+                        if res.emails[j].folder == "INBOX" && res.emails[j].uid > cur_max {
+                            cur_max = res.emails[j].uid
+                            who = res.emails[j].sender.clone()
+                            subj = res.emails[j].subject.clone()
+                        }
+                    }
+                    if prev_max > 0u64 && cur_max > prev_max {
+                        let sound_path: str = if prefs.enabled { ensure_sound_wav(app_dir, prefs.sound) } else { "" }
+                        if prefs.toast_enabled && (std.sys.Fs.exists(toast_script_path) ?? false) {
+                            let args: Vec<str> = [
+                                "-NoProfile",
+                                "-Sta",
+                                "-WindowStyle", "Hidden",
+                                "-ExecutionPolicy", "Bypass",
+                                "-File", toast_script_path.clone(),
+                                "-Title", "New Email · ${who}",
+                                "-Message", subj,
+                                "-Position", prefs.toast_position.clone(),
+                                "-SoundPath", sound_path,
+                                "-AppExe", app_exe_path.clone(),
+                                "-AppDir", app_dir.clone(),
+                            ]
+                            run_cmd_quiet(std.sys.Command {
+                                program: "powershell.exe",
+                                args,
+                                cwd: app_dir.clone(),
+                                env: .None,
+                                stdout: .Null,
+                                stderr: .Null,
+                                timeout_ns: 12_000_000_000u64,
+                                raw_win_args: .None,
+                            })
+                        } else if sound_path.len() > 0u64 {
+                            let args: Vec<str> = [
+                                "-NoProfile",
+                                "-WindowStyle", "Hidden",
+                                "-Command", "(New-Object System.Media.SoundPlayer '${sound_path}').PlaySync()",
+                            ]
+                            run_cmd_quiet(std.sys.Command {
+                                program: "powershell.exe",
+                                args,
+                                cwd: app_dir.clone(),
+                                env: .None,
+                                stdout: .Null,
+                                stderr: .Null,
+                                timeout_ns: 8_000_000_000u64,
+                                raw_win_args: .None,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(25_000i64))
+    }
+}
