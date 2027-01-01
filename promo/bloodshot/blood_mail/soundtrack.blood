@@ -1,0 +1,379 @@
+/// Original soundtrack for the blood-mail launch film, synthesised sample by sample in Blood:
+/// a soft whoosh into the liquid impact at 1.5 s, a short lull, a steady 120 BPM driving beat
+/// from 4.0 s with accents at 9.0 and 13.0 s, a dip at 21.5 s, the biggest hit at 22.5 s and a
+/// fade to silence by 27 s.
+namespace bloodshot.blood_mail
+
+priv const SR_F: f64 = 48000.0
+priv const BEAT_S: f64 = 0.5
+priv const BEAT0_S: f64 = 4.0
+priv const BEAT_END_S: f64 = 21.5
+
+priv const KICK_GAIN: f64 = 0.58
+priv const BASS_GAIN: f64 = 0.20
+priv const STAB_GAIN: f64 = 0.065
+priv const HAT_GAIN: f64 = 0.045
+priv const CLAP_GAIN: f64 = 0.13
+
+priv fn mix_stereo(mut tr: audio.sfx.Track, fi: u64, l: f64, r: f64) {
+    let total = tr.samples.len() / 2u64
+    if fi < total {
+        let i = fi * 2u64
+        tr.samples[i] = (tr.samples[i].to_f64() + l).to_f32()
+        tr.samples[i + 1u64] = (tr.samples[i + 1u64].to_f64() + r).to_f32()
+    }
+}
+
+/// Pitch-dropping sine thump (kick, sub hit, stamp body): starts at `f0` Hz and settles on `f1`.
+priv fn add_thump(mut tr: audio.sfx.Track, at_s: f64, gain: f64, f0: f64, f1: f64, decay_s: f64) {
+    let start = (at_s * SR_F).to_u64()
+    let len = (decay_s * 7.0 * SR_F).to_u64()
+    let total = tr.frames()
+    let phase: f64 = 0.0
+    for i in 0..len {
+        let fi = start + i
+        if fi >= total { break }
+        let t = i.to_f64() / SR_F
+        let f = f1 + (f0 - f1) * std.f64.exp(-t / (decay_s * 0.24))
+        phase = phase + std.f64.TAU * f / SR_F
+        let attack = 1.0 - std.f64.exp(-t / 0.0015)
+        let env = std.f64.exp(-t / decay_s) * attack
+        let s = std.f64.sin(phase) * env * gain
+        mix_stereo(mut tr, fi, s, s)
+    }
+}
+
+/// Band-passed noise burst with exponential decay (`lp_hz` is the upper, `hp_hz` the lower edge).
+priv fn add_noise_burst(
+    mut tr: audio.sfx.Track, at_s: f64, dur_s: f64, gain: f64, decay_s: f64,
+    lp_hz: f64, hp_hz: f64, pan: f64,
+) {
+    let start = (at_s * SR_F).to_u64()
+    let len = (dur_s * SR_F).to_u64()
+    let total = tr.frames()
+    let a_hi = std.f64.exp(-std.f64.TAU * lp_hz / SR_F)
+    let a_lo = std.f64.exp(-std.f64.TAU * hp_hz / SR_F)
+    let lp_l: f64 = 0.0
+    let lp2_l: f64 = 0.0
+    let lp_r: f64 = 0.0
+    let lp2_r: f64 = 0.0
+    let gl = 0.5 - 0.5 * pan
+    let gr = 0.5 + 0.5 * pan
+    for i in 0..len {
+        let fi = start + i
+        if fi >= total { break }
+        let t = i.to_f64() / SR_F
+        let wl = tr.white_noise()
+        let wr = tr.white_noise()
+        lp_l = lp_l * a_hi + wl * (1.0 - a_hi)
+        lp2_l = lp2_l * a_lo + lp_l * (1.0 - a_lo)
+        lp_r = lp_r * a_hi + wr * (1.0 - a_hi)
+        lp2_r = lp2_r * a_lo + lp_r * (1.0 - a_lo)
+        let attack = std.f64.min(1.0, t / 0.002)
+        let env = std.f64.exp(-t / decay_s) * attack
+        let bl = (lp_l - lp2_l) * env * gain * gl * 2.0
+        let br = (lp_r - lp2_r) * env * gain * gr * 2.0
+        mix_stereo(mut tr, fi, bl, br)
+    }
+}
+
+/// Sweeping band-limited noise whoosh from `start_s` to `end_s`: centre rises `f_lo` -> `f_hi`,
+/// loudness follows u^power so it leans into its end.
+priv fn add_whoosh(
+    mut tr: audio.sfx.Track, start_s: f64, end_s: f64, gain: f64,
+    f_lo: f64, f_hi: f64, power: f64, tail_s: f64,
+) {
+    let start = (start_s * SR_F).to_u64()
+    let mid = (end_s * SR_F).to_u64()
+    let end = ((end_s + tail_s) * SR_F).to_u64()
+    let total = tr.frames()
+    if mid <= start { return }
+    let lp_l: f64 = 0.0
+    let lp2_l: f64 = 0.0
+    let lp_r: f64 = 0.0
+    let lp2_r: f64 = 0.0
+    for i in start..end {
+        if i >= total { break }
+        let u: f64 = if i < mid {
+            (i - start).to_f64() / (mid - start).to_f64()
+        } else { 1.0 }
+        let f = f_lo + (f_hi - f_lo) * u * u
+        let a_hi = std.f64.exp(-std.f64.TAU * f * 2.2 / SR_F)
+        let a_lo = std.f64.exp(-std.f64.TAU * f * 0.55 / SR_F)
+        let wl = tr.white_noise()
+        let wr = tr.white_noise()
+        lp_l = lp_l * a_hi + wl * (1.0 - a_hi)
+        lp2_l = lp2_l * a_lo + lp_l * (1.0 - a_lo)
+        lp_r = lp_r * a_hi + wr * (1.0 - a_hi)
+        lp2_r = lp2_r * a_lo + lp_r * (1.0 - a_lo)
+        let rise = std.f64.pow(u, power)
+        let tail: f64 = if i < mid { 1.0 } else {
+            let v = 1.0 - (i - mid).to_f64() / std.num.max<f64>(1.0, (end - mid).to_f64())
+            v * v
+        }
+        let env = rise * tail
+        let pan_l = 0.72 + 0.28 * (1.0 - u)
+        let pan_r = 0.72 + 0.28 * u
+        mix_stereo(mut tr, i, (lp_l - lp2_l) * env * gain * pan_l * 1.6, (lp_r - lp2_r) * env * gain * pan_r * 1.6)
+    }
+}
+
+/// A plucked bass note: fundamental plus a filtered second and third harmonic, fast decay.
+priv fn add_bass(mut tr: audio.sfx.Track, at_s: f64, hz: f64, gain: f64, decay_s: f64) {
+    let start = (at_s * SR_F).to_u64()
+    let len = (decay_s * 6.0 * SR_F).to_u64()
+    let total = tr.frames()
+    for i in 0..len {
+        let fi = start + i
+        if fi >= total { break }
+        let t = i.to_f64() / SR_F
+        let attack = 1.0 - std.f64.exp(-t / 0.003)
+        let env = std.f64.exp(-t / decay_s) * attack
+        let p = std.f64.TAU * hz * t
+        let s = (std.f64.sin(p) + 0.42 * std.f64.sin(2.0 * p) * std.f64.exp(-t / (decay_s * 0.5))
+            + 0.20 * std.f64.sin(3.0 * p) * std.f64.exp(-t / (decay_s * 0.32))) * env * gain
+        mix_stereo(mut tr, fi, s, s)
+    }
+}
+
+/// A short synth stab: three detuned partials with a soft attack, spread slightly in stereo.
+priv fn add_stab(mut tr: audio.sfx.Track, at_s: f64, hz: f64, gain: f64, decay_s: f64, pan: f64) {
+    let start = (at_s * SR_F).to_u64()
+    let len = (decay_s * 6.0 * SR_F).to_u64()
+    let total = tr.frames()
+    let gl = 0.5 - 0.5 * pan
+    let gr = 0.5 + 0.5 * pan
+    for i in 0..len {
+        let fi = start + i
+        if fi >= total { break }
+        let t = i.to_f64() / SR_F
+        let attack = 1.0 - std.f64.exp(-t / 0.004)
+        let env = std.f64.exp(-t / decay_s) * attack
+        let p = std.f64.TAU * hz * t
+        let s = (std.f64.sin(p) + 0.35 * std.f64.sin(2.0 * p) + 0.18 * std.f64.sin(3.0 * p)) * env * gain
+        mix_stereo(mut tr, fi, s * gl * 2.0, s * gr * 2.0)
+    }
+}
+
+/// A bell / metallic ring made of inharmonic partials, used on the accents and the final hit.
+priv fn add_bell(mut tr: audio.sfx.Track, at_s: f64, hz: f64, gain: f64, decay_s: f64, pan: f64) {
+    let ratios: [f64; 4] = [1.0, 2.0, 3.01, 4.23]
+    let amps: [f64; 4] = [1.0, 0.42, 0.22, 0.12]
+    let start = (at_s * SR_F).to_u64()
+    let len = (decay_s * 6.0 * SR_F).to_u64()
+    let total = tr.frames()
+    let gl = 0.5 - 0.5 * pan
+    let gr = 0.5 + 0.5 * pan
+    for i in 0..len {
+        let fi = start + i
+        if fi >= total { break }
+        let t = i.to_f64() / SR_F
+        let attack = 1.0 - std.f64.exp(-t / 0.003)
+        let env = std.f64.exp(-t / decay_s) * attack
+        let s: f64 = 0.0
+        for k in 0..4u64 {
+            s = s + std.f64.sin(std.f64.TAU * hz * ratios[k] * t) * amps[k] * std.f64.exp(-t / (decay_s / (1.0 + 0.6 * k.to_f64())))
+        }
+        let out = s * env * gain
+        mix_stereo(mut tr, fi, out * gl * 2.0, out * gr * 2.0)
+    }
+}
+
+/// Low sine riser (no high-frequency noise), used to lift the lull into the beat.
+priv fn add_sub_riser(mut tr: audio.sfx.Track, start_s: f64, end_s: f64, gain: f64, f_lo: f64, f_hi: f64) {
+    let start = (start_s * SR_F).to_u64()
+    let end = (end_s * SR_F).to_u64()
+    let total = tr.frames()
+    if end <= start { return }
+    let phase: f64 = 0.0
+    for i in start..end {
+        if i >= total { break }
+        let u = (i - start).to_f64() / (end - start).to_f64()
+        let f = f_lo + (f_hi - f_lo) * u * u
+        phase = phase + std.f64.TAU * f / SR_F
+        let env = u * u * (1.0 - 0.1 * u)
+        let s = (std.f64.sin(phase) + 0.25 * std.f64.sin(phase * 2.0)) * env * gain
+        mix_stereo(mut tr, i, s, s)
+    }
+}
+
+/// Low sustained pad for the final hold, stereo-detuned.
+priv fn add_pad(mut tr: audio.sfx.Track, start_s: f64, end_s: f64, hz: f64, gain: f64) {
+    let start = (start_s * SR_F).to_u64()
+    let end = (end_s * SR_F).to_u64()
+    let total = tr.frames()
+    for i in start..end {
+        if i >= total { break }
+        let t = (i - start).to_f64() / SR_F
+        let dur = (end - start).to_f64() / SR_F
+        let u = t / dur
+        let env = (1.0 - std.f64.exp(-t / 0.12)) * (1.0 - u) * (1.0 - u * 0.35)
+        let l = (std.f64.sin(std.f64.TAU * hz * t) + 0.30 * std.f64.sin(std.f64.TAU * hz * 2.0 * t + 0.4)) * gain * env
+        let r = (std.f64.sin(std.f64.TAU * (hz * 1.004) * t + 0.7) + 0.30 * std.f64.sin(std.f64.TAU * hz * 2.0 * t + 1.1)) * gain * env
+        mix_stereo(mut tr, i, l, r)
+    }
+}
+
+/// The steady driving beat: 120 BPM kick, pumping bass on 8ths, chord stabs and hats.
+priv fn add_beat(mut tr: audio.sfx.Track) {
+    let bars: u64 = 9u64
+    let kicks: u64 = ((BEAT_END_S - BEAT0_S) / BEAT_S).to_u64()
+    // Chord cycle (2 s per chord: A minor, F, C, G).
+    let roots: [f64; 4] = [55.0, 43.65, 65.41, 49.0]
+    let triad_a: [f64; 4] = [110.0, 87.31, 130.81, 98.0]
+    let triad_b: [f64; 4] = [164.81, 130.81, 196.0, 146.83]
+    let bass_pat: [f64; 8] = [1.0, 1.0, 1.5, 1.0, 2.0, 1.0, 1.8, 1.0]
+    for k in 0..kicks {
+        let t = BEAT0_S + k.to_f64() * BEAT_S
+        if t >= BEAT_END_S - 0.001 { break }
+        let chord = (k / 4u64) % 4u64
+        let accent: f64 = if k % 4u64 == 0u64 { 1.18 } else { 1.0 }
+        add_thump(mut tr, t, KICK_GAIN * accent, 165.0, 47.0, 0.15)
+        add_noise_burst(mut tr, t, 0.03, 0.18 * accent, 0.006, 6000.0, 1200.0, 0.0)
+        // Chord stab on every beat.
+        add_stab(mut tr, t, triad_a[chord], STAB_GAIN, 0.16, -0.25)
+        add_stab(mut tr, t, triad_b[chord], STAB_GAIN * 0.8, 0.14, 0.25)
+        // Clap on beats 2 and 4.
+        if k % 2u64 == 1u64 {
+            add_noise_burst(mut tr, t, 0.16, CLAP_GAIN, 0.055, 3200.0, 900.0, 0.0)
+        }
+        // Pumping bass and hats on the 8ths.
+        for e in 0..2u64 {
+            let te = t + e.to_f64() * 0.25
+            if te >= BEAT_END_S - 0.001 { continue }
+            let mul = bass_pat[(k * 2u64 + e) % 8u64]
+            add_bass(mut tr, te, roots[chord] * mul, BASS_GAIN, 0.15)
+            if e == 1u64 {
+                add_noise_burst(mut tr, te, 0.05, HAT_GAIN, 0.012, 12000.0, 6500.0, if k % 2u64 == 0u64 { -0.3 } else { 0.3 })
+            }
+        }
+        let _ = bars
+    }
+}
+
+priv fn add_accents(mut tr: audio.sfx.Track) {
+    // Accent at 9.0 s (memory result).
+    add_whoosh(mut tr, 8.46, 9.0, 0.16, 320.0, 3400.0, 2.2, 0.03)
+    add_thump(mut tr, 9.0, 0.52, 130.0, 52.0, 0.22)
+    add_noise_burst(mut tr, 9.0, 0.55, 0.30, 0.12, 9000.0, 900.0, 0.0)
+    add_bell(mut tr, 9.0, 440.0, 0.10, 0.70, -0.25)
+    add_bell(mut tr, 9.0, 659.26, 0.075, 0.55, 0.25)
+    add_bell(mut tr, 9.0, 880.0, 0.05, 0.45, 0.0)
+
+    // Accent at 13.0 s (the red pulse hits the eight envelopes).
+    add_whoosh(mut tr, 12.44, 13.0, 0.17, 300.0, 3800.0, 2.2, 0.03)
+    add_thump(mut tr, 13.0, 0.55, 140.0, 55.0, 0.22)
+    add_noise_burst(mut tr, 13.0, 0.55, 0.32, 0.12, 10000.0, 1000.0, 0.0)
+    add_bell(mut tr, 13.0, 523.25, 0.10, 0.70, 0.25)
+    add_bell(mut tr, 13.0, 783.99, 0.075, 0.55, -0.25)
+    add_bell(mut tr, 13.0, 1046.5, 0.045, 0.42, 0.0)
+    // Zap that rides the pulse across the field.
+    let start = (13.0 * SR_F).to_u64()
+    let total = tr.frames()
+    let phase: f64 = 0.0
+    for i in 0..(0.26 * SR_F).to_u64() {
+        let fi = start + i
+        if fi >= total { break }
+        let t = i.to_f64() / SR_F
+        let f = 1500.0 * std.f64.exp(-t / 0.07) + 210.0
+        phase = phase + std.f64.TAU * f / SR_F
+        let env = std.f64.exp(-t / 0.08) * (1.0 - std.f64.exp(-t / 0.002))
+        let s = std.f64.sin(phase) * env * 0.14
+        mix_stereo(mut tr, fi, s * 0.6, s * 1.0)
+    }
+}
+
+/// Soft odometer ticks on every step of the falling CPU counter (10 steps, 175 ms apart),
+/// with a small falling blip so the count-down is audible as well as visible.
+priv fn add_cpu_ticks(mut tr: audio.sfx.Track) {
+    let step_ns = (T_CPU_FALL_END_NS - T_CPU_FALL_START_NS) / CPU_FALL_STEPS
+    for k in 1..=CPU_FALL_STEPS {
+        let at_s = (T_CPU_FALL_START_NS + k * step_ns).to_f64() / 1_000_000_000.0
+        let u = k.to_f64() / CPU_FALL_STEPS.to_f64()
+        add_noise_burst(mut tr, at_s, 0.028, 0.070, 0.005, 5400.0, 1700.0, 0.0)
+        add_stab(mut tr, at_s, 1240.0 - 760.0 * u, 0.030, 0.040, 0.0)
+    }
+}
+
+/// Dip at 21.5 s and the biggest hit at 22.5 s.
+priv fn add_dip_and_hit(mut tr: audio.sfx.Track) {
+    // The floor drops out at 21.5: a low thud and a sub swell under a reverse riser.
+    add_thump(mut tr, 21.5, 0.28, 110.0, 38.0, 0.30)
+    let start = (21.5 * SR_F).to_u64()
+    let end = (22.5 * SR_F).to_u64()
+    let total = tr.frames()
+    let phase: f64 = 0.0
+    for i in start..end {
+        if i >= total { break }
+        let u = (i - start).to_f64() / (end - start).to_f64()
+        let f = 36.0 + 18.0 * u
+        phase = phase + std.f64.TAU * f / SR_F
+        let env = u * u * (1.0 - 0.15 * u)
+        let s = (std.f64.sin(phase) + 0.3 * std.f64.sin(phase * 2.0)) * env * 0.15
+        mix_stereo(mut tr, i, s, s)
+    }
+    add_whoosh(mut tr, 21.56, 22.5, 0.14, 180.0, 4200.0, 2.4, 0.02)
+
+    // The biggest hit at 22.5 s.
+    add_thump(mut tr, 22.5, 0.98, 108.0, 33.0, 0.52)
+    add_thump(mut tr, 22.5, 0.36, 240.0, 62.0, 0.16)
+    add_noise_burst(mut tr, 22.5, 0.9, 0.55, 0.11, 7000.0, 300.0, 0.0)
+    add_noise_burst(mut tr, 22.5, 0.6, 0.16, 0.22, 12000.0, 3000.0, 0.0)
+    add_bell(mut tr, 22.5, 73.42, 0.16, 1.9, 0.0)
+    add_bell(mut tr, 22.5, 110.0, 0.14, 1.6, -0.2)
+    add_bell(mut tr, 22.5, 146.83, 0.12, 1.35, 0.2)
+    add_bell(mut tr, 22.5, 293.66, 0.085, 1.05, -0.3)
+    add_bell(mut tr, 22.5, 440.0, 0.065, 0.9, 0.3)
+    add_bell(mut tr, 22.5, 587.33, 0.05, 0.75, 0.0)
+    // Warm chord under the hold.
+    add_pad(mut tr, 22.5, 27.0, 73.42, 0.080)
+    add_pad(mut tr, 22.6, 27.0, 110.0, 0.060)
+    add_pad(mut tr, 22.7, 27.0, 146.83, 0.045)
+}
+
+/// Raised-cosine fade on the master so the film ends in true silence at 27 s.
+priv fn fade_out_master(mut buf: audio.Buffer, from_s: f64, to_s: f64) {
+    let sr = buf.sample_rate.to_f64()
+    let total = buf.frames()
+    let i0 = (from_s * sr).to_u64()
+    let i1 = (to_s * sr).to_u64()
+    if i1 <= i0 { return }
+    for i in i0..total {
+        let g: f32 = if i >= i1 { 0.0 } else {
+            let u = (i - i0).to_f64() / (i1 - i0).to_f64()
+            (0.5 + 0.5 * std.f64.cos(std.f64.PI * u)).to_f32()
+        }
+        buf.samples[i * 2u64] = buf.samples[i * 2u64] * g
+        buf.samples[i * 2u64 + 1u64] = buf.samples[i * 2u64 + 1u64] * g
+    }
+}
+
+priv fn synthesize_soundtrack() -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    let tr = audio.sfx.Track.new(DURATION_NS, 48000u32)
+
+    // 0.0-1.5: soft whoosh into the drop; 1.5: liquid impact; then a short lull.
+    add_whoosh(mut tr, 0.0, T_IMPACT_NS.to_f64() / 1_000_000_000.0, 0.24, 150.0, 1500.0, 1.8, 0.0)
+    let hit_s = T_IMPACT_NS.to_f64() / 1_000_000_000.0
+    add_thump(mut tr, hit_s, 0.62, 150.0, 44.0, 0.24)
+    add_noise_burst(mut tr, hit_s, 0.20, 0.34, 0.05, 5200.0, 300.0, 0.0)
+    add_noise_burst(mut tr, hit_s + 0.01, 0.75, 0.16, 0.20, 6500.0, 1400.0, 0.0)
+    add_bass(mut tr, hit_s, 146.83, 0.14, 0.22)
+    add_bass(mut tr, hit_s + 0.09, 110.0, 0.10, 0.20)
+
+    // Soft sub riser out of the lull into the beat at 4.0 s (pure low sine, no noise floor).
+    add_sub_riser(mut tr, 3.30, 4.0, 0.15, 46.0, 92.0)
+
+    // 4.0-21.5: steady driving beat at 120 BPM.
+    add_beat(mut tr)
+    add_accents(mut tr)
+    add_cpu_ticks(mut tr)
+
+    // 21.5 dip, 22.5 biggest hit, fade by 27.0.
+    add_dip_and_hit(mut tr)
+
+    let raw = tr.to_buffer()
+    let mastered = audio.master_buffer_lufs(raw, -16.0f32, -1.6f32)
+    fade_out_master(mut mastered, 25.30, 26.96)
+    bloodshot.write_wav_i16(AUDIO_PATH, mastered)?
+    AUDIO_PATH
+}

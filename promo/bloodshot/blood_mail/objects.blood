@@ -1,0 +1,224 @@
+/// Hero props for the blood-mail launch film: mail envelopes, the crown splash, the glass memory
+/// tubes and the wax seal. Every prop is pure geometry drawn from the film clock.
+namespace bloodshot.blood_mail
+
+/// A tall glass tube standing on `base_y`, centred on `cx`: glass shell, mirrored floor column,
+/// liquid column filled to `fill_frac` of the inner height, meniscus and glass highlight.
+priv fn draw_tube(
+    mut stage: bloodshot.Stage,
+    cx: f32,
+    top_y: f32,
+    base_y: f32,
+    w: f32,
+    fill_frac: f32,
+    liquid: ui.Color,
+    rim: ui.Color,
+    glow: f32,
+) {
+    let h = base_y - top_y
+    let cy = (top_y + base_y) * 0.5
+    // Reflected liquid column on the glossy floor.
+    grad_rect_v(mut stage, cx - w * 0.40, base_y + 2.0, w * 0.80, 56.0, ink_alpha(liquid, 0.34), ink_alpha(liquid, 0.0))
+    // Glass shell: bright rim, smoky interior.
+    fill_rrect(mut stage, cx, cy, w, h, w * 0.5, ink_alpha(rim, 0.55), 0.0)
+    fill_rrect(mut stage, cx, cy, w - 2.8, h - 2.8, (w - 2.8) * 0.5, ui.Color.srgb(15u8, 13u8, 15u8, 1.0), 0.0)
+
+    let inner_h = h - 5.6
+    let inner_w = w - 5.6
+    let f = ui.clamp01(fill_frac)
+    let lh = inner_h * f
+    let base_inner = base_y - 2.8
+    if lh > 0.8 {
+        let lcy = base_inner - lh * 0.5
+        let lr = std.num.min<f32>(inner_w * 0.5, lh * 0.5)
+        if glow > 0.01 {
+            radial_glow(mut stage, cx, base_inner - lh * 0.5, w * 1.3, lh * 0.65 + 14.0, liquid, 0.26 * glow, 4u64, 28u64)
+        }
+        fill_rrect(mut stage, cx, lcy, inner_w, lh, lr, liquid, 0.0)
+        if lh > 8.0 {
+            grad_rect_v(
+                mut stage, cx - inner_w * 0.5 + 0.8, base_inner - lh * 0.60, inner_w - 1.6, lh * 0.60 - 0.8,
+                ink_alpha(VOID, 0.0), ink_alpha(VOID, 0.42),
+            )
+        }
+        // Meniscus: a bright wet ellipse at the top of the liquid.
+        let men_y = base_inner - lh + 1.4
+        let men_ry = std.num.max<f32>(2.2, inner_w * 0.055)
+        fill_ellipse(mut stage, cx, men_y, inner_w * 0.5 - 0.8, men_ry, ink_alpha(rim, 0.95), 30u64)
+        fill_ellipse(mut stage, cx, men_y - 0.3, inner_w * 0.33, std.num.max<f32>(1.0, men_ry * 0.5), ink_alpha(OFF_WHITE, 0.60), 24u64)
+    }
+
+    // Long glass highlight along the left inside edge, plus a bright upper catch.
+    fill_rrect(mut stage, cx - w * 0.26, cy, 3.0, h - 30.0, 1.5, ink_alpha(OFF_WHITE, 0.13), 0.0)
+    fill_rrect(mut stage, cx - w * 0.26, top_y + 26.0, 3.0, h * 0.18, 1.5, ink_alpha(OFF_WHITE, 0.32), 0.0)
+    // Top rim glint.
+    fill_ellipse(mut stage, cx, top_y + 1.4, w * 0.5 - 0.6, 2.0, ink_alpha(rim, 0.78), 28u64)
+}
+
+/// A mail envelope centred on (cx, cy), `w` x `h`, rotated clockwise by `deg`:
+/// rounded body, folded top flap, V crease and a wax dot where the flap closes.
+priv fn draw_envelope(
+    mut stage: bloodshot.Stage,
+    cx: f32, cy: f32, w: f32, h: f32, deg: f32,
+    body: ui.Color, fold: ui.Color, edge: ui.Color, seal: ui.Color,
+) {
+    if w <= 0.5 || h <= 0.5 || body.a <= 0.002 { return }
+    let rad = deg * (std.f32.PI / 180.0)
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let r = h * 0.075
+    fill_rrect(mut stage, cx, cy, w, h, r, body, deg)
+
+    // Folded top flap.
+    let tip_l = rotated(cx, cy, 0.0, h * 0.06, c, s)
+    let tl = rotated(cx, cy, -hw + 0.6, -hh + 0.6, c, s)
+    let tr = rotated(cx, cy, hw - 0.6, -hh + 0.6, c, s)
+    stage.fill_polygon([tl, tr, tip_l], fold, 1.0)
+
+    // Flap crease lines.
+    let lw = std.num.max<f32>(0.9, h * 0.030)
+    grad_line(mut stage, tl.x, tl.y, tip_l.x, tip_l.y, lw, edge)
+    grad_line(mut stage, tr.x, tr.y, tip_l.x, tip_l.y, lw, edge)
+
+    // Wax dot at the flap point (fewer segments on the small field envelopes).
+    let dot_segs: u64 = if h > 60.0 { 24u64 } else { 10u64 }
+    let glint_segs: u64 = if h > 60.0 { 16u64 } else { 6u64 }
+    fill_ellipse(mut stage, tip_l.x, tip_l.y + h * 0.02, h * 0.105, h * 0.105, seal, dot_segs)
+    fill_ellipse(
+        mut stage, tip_l.x - h * 0.03, tip_l.y - h * 0.01,
+        h * 0.034, h * 0.034, ink_alpha(OFF_WHITE, seal.a * 0.45), glint_segs,
+    )
+}
+
+/// A glossy red wax seal stamped with an envelope emblem, centred on (cx, cy), radius `radius`.
+/// `press` (0..1) is the impact squash and `glow` drives the rim light.
+priv fn draw_wax_seal(mut stage: bloodshot.Stage, cx: f32, cy: f32, radius: f32, press: f32, glow: f32) {
+    if radius <= 1.0 { return }
+    let segs: u64 = 78u64
+    // Soft cast shadow on the floor.
+    fill_ellipse(mut stage, cx, cy + radius * 0.94, radius * 1.02, radius * 0.15, ink_alpha(VOID, 0.75), 48u64)
+    // Outer wax blob, slightly darker than the face.
+    let outer: Vec<ui.canvas.Pt> = []
+    for i in 0..segs {
+        let th = std.f32.TAU * i.to_f32() / segs.to_f32()
+        let rr = radius * (1.0 + 0.034 * std.f32.sin(3.0 * th + 0.7) + 0.022 * std.f32.sin(7.0 * th + 1.9) + 0.010 * std.f32.sin(11.0 * th + 0.3))
+        outer.push(pt(cx + std.f32.cos(th) * rr, cy + std.f32.sin(th) * rr))
+    }
+    stage.fill_polygon(outer.view_of(), ui.Color.srgb(92u8, 4u8, 8u8, 1.0), 1.0)
+    // Main wax face, nudged up-left so the blob reads as a thick poured edge.
+    let face: Vec<ui.canvas.Pt> = []
+    for i in 0..segs {
+        let th = std.f32.TAU * i.to_f32() / segs.to_f32()
+        let rr = radius * 0.955 * (1.0 + 0.030 * std.f32.sin(3.0 * th + 0.7) + 0.018 * std.f32.sin(7.0 * th + 1.9))
+        face.push(pt(cx - radius * 0.012 + std.f32.cos(th) * rr, cy - radius * 0.020 + std.f32.sin(th) * rr))
+    }
+    stage.fill_polygon(face.view_of(), DEEP_RED, 1.0)
+    // Raised rim, then the recessed stamp field.
+    fill_ellipse(mut stage, cx, cy, radius * 0.84, radius * 0.84, ui.Color.srgb(144u8, 8u8, 13u8, 1.0), 64u64)
+    fill_ellipse(mut stage, cx, cy, radius * 0.715, radius * 0.715, ui.Color.srgb(86u8, 4u8, 7u8, 1.0), 64u64)
+    ellipse_ring(mut stage, cx, cy, radius * 0.715, radius * 0.715, 2.0, ink_alpha(RED_HOT, 0.42 + 0.25 * glow), 56u64)
+    ellipse_ring(mut stage, cx, cy, radius * 0.84, radius * 0.84, 1.5, ink_alpha(OFF_WHITE, 0.22), 56u64)
+    // Embossed envelope emblem.
+    draw_envelope(
+        mut stage, cx, cy, radius * 0.78, radius * 0.52, 0.0,
+        ui.Color.srgb(172u8, 12u8, 18u8, 1.0), ui.Color.srgb(206u8, 20u8, 30u8, 1.0),
+        ink_alpha(OFF_WHITE, 0.55), ink_alpha(PINK, 0.95),
+    )
+    // Gloss: broad sheen top-left, tight hot specular, pink bounce on the lower rim.
+    radial_glow(mut stage, cx - radius * 0.34, cy - radius * 0.40, radius * 0.62, radius * 0.42, OFF_WHITE, 0.15 + 0.07 * glow, 4u64, 28u64)
+    fill_ellipse(mut stage, cx - radius * 0.45, cy - radius * 0.50, radius * 0.115, radius * 0.055, ink_alpha(OFF_WHITE, 0.58), 24u64)
+    ellipse_ring(mut stage, cx, cy + radius * 0.02, radius * 0.90, radius * 0.90, 1.4, ink_alpha(PINK, 0.24), 48u64)
+}
+
+/// Ripple rings spreading on the liquid plane after the envelope lands.
+priv fn draw_ripples(mut stage: bloodshot.Stage, cx: f32, cy: f32, t_ns: u64, push: f32) {
+    if t_ns < T_IMPACT_NS { return }
+    for k in 0..3u64 {
+        let u = bloodshot.ramp(t_ns, T_IMPACT_NS + bloodshot.ms(60u64 + k * 150u64), bloodshot.ms(1500u64))
+        if u <= 0.0 || u >= 1.0 { continue }
+        let rr = (34.0 + 240.0 * u) * push
+        let a = 0.60 * (1.0 - u) * (1.0 - u)
+        ellipse_ring(mut stage, cx, cy + 4.0, rr, rr * 0.22, 1.8, ink_alpha(PINK, a), 44u64)
+    }
+}
+
+/// Crown splash thrown up when the envelope hits the red liquid: hot flash, liquid blister,
+/// ring of tapered liquid spikes (back half then front half) and flying droplets.
+priv fn draw_crown(
+    mut stage: bloodshot.Stage, cx: f32, cy: f32, t_ns: u64, push: f32,
+) {
+    if t_ns < T_IMPACT_NS { return }
+    let rise = bloodshot.ease_at(bloodshot.Ease.ExpoOut, bloodshot.ramp(t_ns, T_IMPACT_NS, bloodshot.ms(210u64)))
+    let life = 1.0 - bloodshot.smoother(bloodshot.ramp(t_ns, T_IMPACT_NS + bloodshot.ms(430u64), bloodshot.ms(640u64)))
+    let amp = rise * life
+    if amp <= 0.01 { return }
+
+    let spread = bloodshot.ease_at(bloodshot.Ease.ExpoOut, bloodshot.ramp(t_ns, T_IMPACT_NS, bloodshot.ms(520u64)))
+    let rx = (22.0 + 60.0 * spread) * push
+    let ry = rx * 0.23
+
+    // Hot flash on the surface at the instant of impact.
+    let flash = bloodshot.flash(t_ns, T_IMPACT_NS, bloodshot.ms(520u64))
+    if flash > 0.01 {
+        radial_glow(mut stage, cx, cy + 2.0, 170.0 * push, 34.0 * push, RED_HOT, 0.55 * flash, 4u64, 36u64)
+    }
+
+    // Liquid blister lifted by the displaced volume.
+    let dome = bloodshot.flash(t_ns, T_IMPACT_NS, bloodshot.ms(460u64))
+    if dome > 0.02 {
+        fill_ellipse(mut stage, cx, cy - 9.0 * dome, 13.0 + 15.0 * dome, 7.0 + 9.0 * dome, ink_alpha(RED_EDGE, 0.92 * dome), 32u64)
+        fill_ellipse(mut stage, cx - 5.0 * dome, cy - 13.0 * dome, 5.0 * dome + 1.0, 2.6 * dome + 0.6, ink_alpha(PINK, 0.8 * dome), 20u64)
+    }
+
+    // Ring of liquid spikes, back half first so the near wall overlaps the far wall.
+    let spikes: u64 = 34u64
+    for half in 0..2u64 {
+        for i in 0..spikes {
+            let th = std.f32.TAU * i.to_f32() / spikes.to_f32() + 0.11
+            let front = std.f32.sin(th) >= 0.0
+            if front != (half == 1u64) { continue }
+            let bx = cx + std.f32.cos(th) * rx
+            let by = cy + std.f32.sin(th) * ry
+            let hv = 0.55 + 0.45 * (((i * 7u64 + 3u64) % 11u64).to_f32() / 10.0)
+            let persp = 0.72 + 0.28 * std.f32.sin(th)
+            let height = 62.0 * amp * hv * persp * push
+            let tx = bx + std.f32.cos(th) * (12.0 * amp * push)
+            let ty = by - height
+            let bw = (1.4 + 3.6 * amp) * (0.78 + 0.22 * hv)
+            let tw = 0.35 + 0.75 * amp
+            let base_ink = ink_alpha(DEEP_RED, 0.98)
+            let tip_ink = ink_alpha(ink_lerp(RED_EDGE, PINK, 0.45 + 0.55 * flash), 0.98)
+            spike_gradient(mut stage, bx, by, tx, ty, bw, tw, base_ink, tip_ink)
+            // Occasional specular bead at the tip.
+            if amp > 0.4 && (i % 3u64 == 0u64) {
+                fill_ellipse(mut stage, tx, ty, 0.8 + 0.5 * amp, 0.8 + 0.5 * amp, ink_alpha(OFF_WHITE, 0.45 * amp), 10u64)
+            }
+        }
+    }
+    // Bright wet rim on the front of the crown.
+    ellipse_ring(
+        mut stage, cx, cy, rx * 0.86, ry * 0.86, 2.2,
+        ink_alpha(ink_lerp(RED_EDGE, PINK, 0.5), 0.55 * amp), 36u64,
+    )
+
+    // Droplets thrown clear of the crown.
+    let tau_s = (t_ns - T_IMPACT_NS).to_f64() / 1_000_000_000.0
+    for j in 0..16u64 {
+        let launch = 0.06 + (j % 4u64).to_f64() * 0.035
+        let dt = tau_s - launch
+        if dt <= 0.0 || dt >= 0.82 { continue }
+        let vx = (j.to_f64() - 7.5) * 26.0
+        let vy = -(140.0 + (j % 5u64).to_f64() * 26.0)
+        let x = cx.to_f64() + vx * dt * push.to_f64()
+        let y = cy.to_f64() - 12.0 + vy * dt + 0.5 * 560.0 * dt * dt
+        if y < -8.0 || y > H_PT.to_f64() + 8.0 || x < -8.0 || x > W_PT.to_f64() + 8.0 { continue }
+        let fade = (1.0 - dt / 0.82).to_f32()
+        let rad = (1.2 + 2.4 * fade) * push
+        let hot = j % 3u64 == 0u64
+        let ink = if hot { ink_alpha(RED_HOT, 0.95 * fade) } else { ink_alpha(RED_EDGE, 0.92 * fade) }
+        fill_ellipse(mut stage, x.to_f32(), y.to_f32(), rad, rad * 0.92, ink, 16u64)
+        fill_ellipse(mut stage, x.to_f32() - rad * 0.3, y.to_f32() - rad * 0.3, rad * 0.32, rad * 0.32, ink_alpha(OFF_WHITE, 0.5 * fade), 10u64)
+    }
+}

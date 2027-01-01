@@ -1,0 +1,40 @@
+﻿{
+    "programs": [
+
+    ],
+    "stream_groups": [
+
+    ],
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "pix_fmt": "yuv420p",
+            "color_range": "tv",
+            "color_space": "bt709",
+            "color_transfer": "bt709",
+            "color_primaries": "bt709",
+            "avg_frame_rate": "60/1",
+            "bit_rate": "4479179",
+            "nb_read_frames": "1620"
+        },
+        {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "48000",
+            "channels": 2,
+            "avg_frame_rate": "0/0",
+            "bit_rate": "261258",
+            "nb_read_frames": "1266"
+        }
+    ],
+    "format": {
+        "duration": "27.000000",
+        "size": "16043835",
+        "bit_rate": "4753728"
+    }
+}

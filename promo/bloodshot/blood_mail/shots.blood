@@ -1,0 +1,424 @@
+/// The five shots of the blood-mail launch film and the Painter that switches between them
+/// on the film clock. Hard cuts only: each shot owns one idea.
+namespace bloodshot.blood_mail
+
+// ── Shot 1: 0.0-4.0 s — envelope drops into still red liquid, throws a crown splash ─────────
+
+priv fn draw_falling_envelope(v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t_ns: u64) {
+    if t_ns < T_FALL_START_NS || t_ns >= T_IMPACT_NS { return }
+    let fall_ns = T_IMPACT_NS - T_FALL_START_NS
+    let span_s = fall_ns.to_f64() / 1_000_000_000.0
+    let u = bloodshot.ramp(t_ns, T_FALL_START_NS, fall_ns)
+    let y = ENV_START_Y + (ENV_LAND_Y - ENV_START_Y) * u * u
+    let vy_pt: f32 = ((2.0 * (ENV_LAND_Y - ENV_START_Y) * u).to_f64() / span_s).to_f32()
+    let deg = -13.0 * (1.0 - bloodshot.ease_at(bloodshot.Ease.QuadOut, u))
+    let blur = bloodshot.gpu.DirectionalBlur.from_velocity(0.0, vy_pt * 2.0, stage.shutter_s)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(blur))
+    draw_envelope(
+        mut stage, IMPACT_X, y, ENV_W, ENV_H * (0.92 + 0.08 * u), deg,
+        OFF_WHITE, ENV_FOLD, ENV_EDGE, DEEP_RED,
+    )
+    stage.layer_end(v)
+}
+
+priv fn draw_sinking_envelope(mut stage: bloodshot.Stage, t_ns: u64) {
+    let u = bloodshot.ramp(t_ns, T_IMPACT_NS, bloodshot.ms(700u64))
+    let sink = u * u
+    let y = ENV_LAND_Y + 86.0 * sink
+    let deg = 3.5 * sink
+    let body = ink_lerp(OFF_WHITE, ui.Color.srgb(74u8, 8u8, 12u8, 1.0), sink * 0.94)
+    let fold = ink_lerp(ENV_FOLD, ui.Color.srgb(46u8, 3u8, 6u8, 1.0), sink * 0.94)
+    let edge = ink_lerp(ENV_EDGE, DEEP_RED, sink * 0.94)
+    draw_envelope(mut stage, IMPACT_X, y, ENV_W, ENV_H, deg, body, fold, edge, DEEP_RED)
+}
+
+priv fn draw_shot_envelope(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, r: FilmRig, t_ns: u64) {
+    let u = bloodshot.ramp(t_ns, 0u64, T_CUT_MEMORY_NS)
+    let push = 1.0 + 0.040 * bloodshot.ease_at(bloodshot.Ease.QuadOut, u)
+
+    // Soft studio light hanging above the still surface.
+    radial_glow(mut stage, IMPACT_X, LIQUID_Y - 22.0, 310.0, 130.0, DEEP_RED, 0.50, 5u64, 40u64)
+    radial_glow(mut stage, IMPACT_X, LIQUID_Y - 8.0, 130.0, 62.0, RED_EDGE, 0.22, 5u64, 36u64)
+
+    if t_ns >= T_IMPACT_NS {
+        draw_sinking_envelope(mut stage, t_ns)
+    }
+
+    // Still red liquid: bright grazing band at the surface, falling off into near black.
+    // Slightly translucent so the envelope sinks visibly under the surface before it vanishes.
+    grad_rect_v(mut stage, 0.0, LIQUID_Y, W_PT, 46.0, ui.Color.srgb(122u8, 8u8, 12u8, 0.86), ui.Color.srgb(60u8, 4u8, 6u8, 0.92))
+    grad_rect_v(mut stage, 0.0, LIQUID_Y + 46.0, W_PT, H_PT - LIQUID_Y - 46.0, ui.Color.srgb(60u8, 4u8, 6u8, 0.92), ui.Color.srgb(12u8, 0u8, 1u8, 0.97))
+    // Contact flash on the surface at the instant of impact.
+    let hit_flash = bloodshot.flash(t_ns, T_IMPACT_NS, bloodshot.ms(380u64))
+    if hit_flash > 0.01 {
+        radial_glow(mut stage, IMPACT_X, LIQUID_Y + 6.0, 160.0, 22.0, OFF_WHITE, 0.34 * hit_flash, 3u64, 28u64)
+    }
+    // Light pooled on the wet surface.
+    radial_glow(mut stage, IMPACT_X, LIQUID_Y + 28.0, 300.0, 48.0, PINK, 0.16, 5u64, 40u64)
+    radial_glow(mut stage, IMPACT_X, LIQUID_Y + 18.0, 130.0, 22.0, OFF_WHITE, 0.10, 4u64, 32u64)
+    // Crisp meniscus line at the horizon.
+    grad_rect_h(mut stage, 0.0, LIQUID_Y - 0.7, W_PT * 0.5, 1.5, ink_alpha(RED_HOT, 0.0), ink_alpha(RED_HOT, 0.62))
+    grad_rect_h(mut stage, W_PT * 0.5, LIQUID_Y - 0.7, W_PT * 0.5, 1.5, ink_alpha(RED_HOT, 0.62), ink_alpha(RED_HOT, 0.0))
+
+    if t_ns < T_IMPACT_NS {
+        draw_falling_envelope(v, mut stage, t_ns)
+    }
+
+    draw_ripples(mut stage, IMPACT_X, LIQUID_Y + 5.0, t_ns, push)
+    draw_crown(mut stage, IMPACT_X, LIQUID_Y + 3.0, t_ns, push)
+
+    // Headlines wipe in left to right and settle level.
+    let s1 = wipe_style(MARGIN_X, headline_top(124.0, SIZE_HEADLINE), r.w_email_in_blood, SIZE_HEADLINE, OFF_WHITE, cue_lead(T_EMAIL_IN_BLOOD_NS))
+    headline_wipe(mut v, mut stage, "s1a", COPY_EMAIL_IN_BLOOD, s1, t_ns)
+    let s2 = wipe_style(MARGIN_X, headline_top(256.0, SIZE_HEADLINE), r.w_zero_node, SIZE_HEADLINE, PINK, cue_lead(T_ZERO_NODE_NS))
+    headline_wipe(mut v, mut stage, "s1b", COPY_ZERO_NODE, s2, t_ns)
+}
+
+// ── Shot 2: 4.0-11.5 s — two glass memory tubes, red for blood-mail and grey for Node.js bridge ──
+
+priv fn draw_shot_memory(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, r: FilmRig, t_ns: u64) {
+    let shot_ns = T_CUT_EMAILS_NS - T_CUT_MEMORY_NS
+    let u = bloodshot.ramp(t_ns, T_CUT_MEMORY_NS, shot_ns)
+    let z = 1.0 + 0.032 * bloodshot.ease_at(bloodshot.Ease.QuadOut, u)
+    let push = Push { cx: 778.0, cy: 390.0, z }
+    let floor_y = push_y(push, TUBE_BASE)
+    let top_y = push_y(push, TUBE_TOP)
+    let red_x = push_x(push, TUBE_RED_X)
+    let grey_x = push_x(push, TUBE_GREY_X)
+    let tw = TUBE_W * z
+
+    // Soft studio light behind the set.
+    radial_glow(mut stage, 778.0, 292.0, 340.0, 220.0, DEEP_RED, 0.46, 5u64, 40u64)
+    radial_glow(mut stage, 150.0, 30.0, 320.0, 180.0, ui.Color.srgb(120u8, 78u8, 84u8, 1.0), 0.09, 4u64, 36u64)
+
+    // Glossy floor.
+    grad_rect_v(mut stage, 0.0, floor_y, W_PT, 34.0, ui.Color.srgb(44u8, 4u8, 6u8, 1.0), ui.Color.srgb(17u8, 1u8, 2u8, 1.0))
+    grad_rect_v(mut stage, 0.0, floor_y + 34.0, W_PT, H_PT - floor_y - 34.0, ui.Color.srgb(17u8, 1u8, 2u8, 1.0), ui.Color.srgb(4u8, 0u8, 0u8, 1.0))
+    radial_glow(mut stage, 778.0, floor_y + 14.0, 250.0, 30.0, PINK, 0.13, 4u64, 36u64)
+    grad_rect_h(mut stage, 0.0, floor_y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.0), ink_alpha(RED_HOT, 0.42))
+    grad_rect_h(mut stage, W_PT * 0.5, floor_y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.42), ink_alpha(RED_HOT, 0.0))
+
+    // Both columns run for the same interval and stop together; heights stay proportional to MB.
+    let p = bloodshot.ramp(t_ns, T_MEMORY_FILL_NS, T_MEMORY_FULL_NS - T_MEMORY_FILL_NS)
+    let red_val = NUM_BLOOD_MEM_MB * p
+    let grey_val = NUM_NODE_MEM_MB * p
+    let red_frac = p * NUM_BLOOD_MEM_MB / NUM_NODE_MEM_MB
+    let landed = bloodshot.flash(t_ns, T_MEMORY_FULL_NS, bloodshot.ms(520u64))
+    let red_liquid = ink_lerp(DEEP_RED, RED_HOT, 0.22 + 0.42 * landed)
+    let grey_liquid = ink_lerp(GREY, OFF_WHITE, 0.22 * landed)
+    draw_tube(mut stage, grey_x, top_y, floor_y, tw, p, grey_liquid, GREY_LINE, 0.45 + 0.45 * landed)
+    draw_tube(mut stage, red_x, top_y, floor_y, tw, red_frac, red_liquid, PINK, 1.0 + 0.7 * landed)
+
+    // Live counters above the tubes, in a fixed 8-character cell.
+    let counter_a = bloodshot.ramp(t_ns, T_MEMORY_COUNTERS_NS, bloodshot.ms(260u64))
+    if counter_a > 0.004 {
+        let counter_y = top_y - 46.0
+        let red_txt = "${fmt_2dp(red_val)} ${COPY_UNIT_MB}"
+        let grey_txt = "${fmt_2dp(grey_val)} ${COPY_UNIT_MB}"
+        let cell = mono_width(COPY_COUNTER_ZERO_MB, COUNTER_SIZE_TUBE)
+        text_exact(
+            mut v, mut stage, "s2_counter_red", red_txt, red_x - cell * 0.5, counter_y,
+            COUNTER_SIZE_TUBE, FACE_NOTE, mono_width(red_txt, COUNTER_SIZE_TUBE),
+            ink_alpha(OFF_WHITE, counter_a), 0.0, 0u64,
+        )
+        text_exact(
+            mut v, mut stage, "s2_counter_grey", grey_txt, grey_x - cell * 0.5, counter_y,
+            COUNTER_SIZE_TUBE, FACE_NOTE, mono_width(grey_txt, COUNTER_SIZE_TUBE),
+            ink_alpha(GREY_LINE, counter_a), 0.0, 0u64,
+        )
+    }
+
+    // Labels under the tubes.
+    let label_a = bloodshot.ease_at(bloodshot.Ease.CubicOut, bloodshot.ramp(t_ns, T_MEMORY_LABELS_NS, bloodshot.ms(280u64)))
+    if label_a > 0.004 {
+        let label_y = floor_y + 14.0 + 6.0 * (1.0 - label_a)
+        let w_red = mono_width(COPY_BLOOD_LABEL, NOTE_SIZE_TUBE)
+        let w_grey = mono_width(COPY_NODE_BRIDGE, NOTE_SIZE_TUBE)
+        text_exact(
+            mut v, mut stage, "s2_label_red", COPY_BLOOD_LABEL, red_x - w_red * 0.5, label_y,
+            NOTE_SIZE_TUBE, FACE_NOTE, w_red, ink_alpha(OFF_WHITE, label_a), 0.0, 0u64,
+        )
+        text_exact(
+            mut v, mut stage, "s2_label_grey", COPY_NODE_BRIDGE, grey_x - w_grey * 0.5, label_y,
+            NOTE_SIZE_TUBE, FACE_NOTE, w_grey, ink_alpha(GREY_LIGHT, label_a), 0.0, 0u64,
+        )
+    }
+
+    // Big MEMORY wipes in on the cut and is gone by 5.0 s.
+    let mem_style = WipeStyle {
+        dur_ns: 340_000_000u64
+        exit_ns: T_MEMORY_OUT_NS
+        exit_dur_ns: 240_000_000u64
+        ..wipe_style(MARGIN_X, headline_top(136.0, SIZE_HEADLINE), r.w_memory_big, SIZE_HEADLINE, OFF_WHITE, T_CUT_MEMORY_NS)
+    }
+    headline_wipe(mut v, mut stage, "s2_memory", COPY_MEMORY, mem_style, t_ns)
+
+    // Result lockup at 9.0 s.
+    let s_less = wipe_style(MARGIN_X, headline_top(140.0, SIZE_HEADLINE), r.w_6x_less, SIZE_HEADLINE, PINK, cue_lead(T_6X_LESS_NS))
+    headline_wipe(mut v, mut stage, "s2_6x_less", COPY_6X_LESS, s_less, t_ns)
+    let s_mem = wipe_style(MARGIN_X, headline_top(292.0, SIZE_HEADLINE), r.w_memory_result, SIZE_HEADLINE, OFF_WHITE, cue_lead(T_MEMORY_RESULT_NS))
+    headline_wipe(mut v, mut stage, "s2_memory_result", COPY_MEMORY, s_mem, t_ns)
+
+    // Fine print.
+    note_reveal(
+        mut v, mut stage, "s2_note", COPY_MEMORY_NOTE, MARGIN_X, 496.0, NOTE_SIZE_MEMORY,
+        mono_width(COPY_MEMORY_NOTE, NOTE_SIZE_MEMORY), ink_alpha(OFF_WHITE, 0.82), T_MEMORY_NOTE_NS, t_ns,
+    )
+}
+
+// ── Shot 3: 11.5-17.0 s — a wide field of grey envelopes; one red pulse flips eight together ──
+
+priv fn draw_email_row(mut stage: bloodshot.Stage, row: u64, push: Push, t_ns: u64) {
+    let flip = t_ns >= T_PULSE_NS
+    let pulse = bloodshot.flash(t_ns, T_PULSE_NS, bloodshot.ms(520u64))
+    let is_red = flip && row == EMAIL_RED_ROW
+    let pop = if is_red { 1.0 + 0.08 * pulse } else { 1.0 }
+    let row_alpha = EMAIL_ROW_ALPHA[row]
+    let w = EMAIL_ROW_W[row] * pop
+    let h = EMAIL_ROW_H[row] * pop
+    let cy = push_y(push, EMAIL_ROW_Y[row])
+    let dim: f32 = if flip && !is_red { 1.0 - 0.18 * pulse } else { 1.0 }
+    let body = if is_red { ink_lerp(DEEP_RED, RED_HOT, 0.72 * pulse) } else { ui.Color.srgb(76u8, 76u8, 84u8, 1.0) }
+    let fold = if is_red { ink_lerp(ui.Color.srgb(150u8, 8u8, 14u8, 1.0), PINK, 0.65 * pulse) } else { ui.Color.srgb(54u8, 54u8, 62u8, 1.0) }
+    let edge = if is_red { ink_lerp(PINK, OFF_WHITE, 0.55 * pulse) } else { ui.Color.srgb(146u8, 146u8, 156u8, 1.0) }
+    let seal = if is_red { OFF_WHITE } else { ui.Color.srgb(40u8, 40u8, 46u8, 1.0) }
+    let a = row_alpha * dim
+    if is_red {
+        radial_glow(mut stage, 480.0, cy, 450.0, h * 0.62, PINK, 0.28 * (0.35 + 0.65 * pulse), 4u64, 32u64)
+    }
+    for col in 0..EMAIL_COLS {
+        let cx = push_x(push, EMAIL_COL_X0 + col.to_f32() * EMAIL_COL_PITCH)
+        draw_envelope(
+            mut stage, cx, cy, w, h, 0.0,
+            ink_alpha(body, a), ink_alpha(fold, a), ink_alpha(edge, a), ink_alpha(seal, a),
+        )
+    }
+}
+
+priv fn draw_shot_emails(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, r: FilmRig, t_ns: u64) {
+    let shot_ns = T_CUT_CPU_NS - T_CUT_EMAILS_NS
+    let u = bloodshot.ramp(t_ns, T_CUT_EMAILS_NS, shot_ns)
+    let z = 1.0 + 0.036 * bloodshot.ease_at(bloodshot.Ease.QuadOut, u)
+    let push = Push { cx: 480.0, cy: 420.0, z }
+
+    // Soft studio light above a glossy floor.
+    radial_glow(mut stage, 480.0, 140.0, 420.0, 190.0, DEEP_RED, 0.30, 5u64, 40u64)
+    radial_glow(mut stage, 130.0, 36.0, 300.0, 160.0, ui.Color.srgb(116u8, 76u8, 82u8, 1.0), 0.08, 4u64, 36u64)
+    let floor_y = 300.0
+    grad_rect_v(mut stage, 0.0, floor_y, W_PT, 44.0, ui.Color.srgb(36u8, 3u8, 5u8, 1.0), ui.Color.srgb(16u8, 1u8, 2u8, 1.0))
+    grad_rect_v(mut stage, 0.0, floor_y + 44.0, W_PT, H_PT - floor_y - 44.0, ui.Color.srgb(16u8, 1u8, 2u8, 1.0), ui.Color.srgb(4u8, 0u8, 0u8, 1.0))
+    radial_glow(mut stage, 480.0, 436.0, 390.0, 56.0, PINK, 0.11, 4u64, 36u64)
+    grad_rect_h(mut stage, 0.0, floor_y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.0), ink_alpha(RED_HOT, 0.40))
+    grad_rect_h(mut stage, W_PT * 0.5, floor_y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.40), ink_alpha(RED_HOT, 0.0))
+
+    for row in 0..(EMAIL_ROWS - 1u64) {
+        draw_email_row(mut stage, row, push, t_ns)
+    }
+
+    // One red pulse: a bar of light grows across the row, peaks on 13.0 s and decays.
+    let build = bloodshot.ease_at(bloodshot.Ease.QuadOut, bloodshot.ramp(t_ns, T_PULSE_BUILD_NS, T_PULSE_NS - T_PULSE_BUILD_NS))
+    let pulse = bloodshot.flash(t_ns, T_PULSE_NS, bloodshot.ms(560u64))
+    let level = std.num.max<f32>(build, pulse)
+    if level > 0.004 {
+        let row_y = push_y(push, EMAIL_ROW_Y[EMAIL_RED_ROW])
+        let rx = 440.0 * level
+        radial_glow(mut stage, 480.0, row_y, rx, 32.0, PINK, 0.28 * build + 0.55 * pulse, 4u64, 36u64)
+        let half = 424.0 * level
+        let hot = ink_alpha(ink_lerp(PINK, OFF_WHITE, 0.5 * pulse), 0.92 * (0.55 * build + 0.45 * pulse))
+        grad_rect_h(mut stage, 480.0 - half, row_y - 1.0, half, 2.0, ink_alpha(PINK, 0.0), hot)
+        grad_rect_h(mut stage, 480.0, row_y - 1.0, half, 2.0, hot, ink_alpha(PINK, 0.0))
+    }
+
+    // The nearest row sits closest to the lens and falls softly out of focus.
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 0.80 })
+    stage.layer_effect(bloodshot.gpu.LayerEffect.gaussian_blur(3.4, bloodshot.gpu.BlurEdge.Clamp))
+    draw_email_row(mut stage, 3u64, push, t_ns)
+    stage.layer_end(v)
+
+    // Headlines wipe in after the pulse lands.
+    let s8 = wipe_style(MARGIN_X, headline_top(112.0, SIZE_SHOT3), r.w_up_to_8, SIZE_SHOT3, OFF_WHITE, cue_lead(T_UP_TO_8_NS))
+    headline_wipe(mut v, mut stage, "s3_up_to_8", COPY_UP_TO_8_EMAILS, s8, t_ns)
+    let s1 = wipe_style(MARGIN_X, headline_top(232.0, SIZE_SHOT3), r.w_round_trip, SIZE_SHOT3, PINK, cue_lead(T_1_RTT_NS))
+    headline_wipe(mut v, mut stage, "s3_round_trip", COPY_1_ROUND_TRIP, s1, t_ns)
+}
+
+// ── Shot 4: 17.0-21.5 s — low close angle: the CPU counter falls from 281.1 to 15.6 ms ───────
+
+priv fn draw_shot_cpu(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, r: FilmRig, t_ns: u64) {
+    let shot_ns = T_CUT_SEAL_NS - T_CUT_CPU_NS
+    let u = bloodshot.ramp(t_ns, T_CUT_CPU_NS, shot_ns)
+    let push = bloodshot.ease_at(bloodshot.Ease.QuadOut, u)
+    let floor_y = FLOOR4_Y - 5.0 + 9.0 * push
+
+    // Soft studio light and a low, glossy floor; the light breathes in as the camera pushes.
+    radial_glow(mut stage, 480.0, 300.0 - 10.0 * push, 430.0 + 24.0 * push, 215.0 + 12.0 * push, DEEP_RED, 0.34, 5u64, 40u64)
+    radial_glow(mut stage, 150.0 - 14.0 * push, 46.0 + 8.0 * push, 300.0 + 16.0 * push, 160.0 + 8.0 * push, ui.Color.srgb(112u8, 72u8, 78u8, 1.0), 0.08, 4u64, 36u64)
+    grad_rect_v(mut stage, 0.0, floor_y, W_PT, 34.0, ui.Color.srgb(42u8, 4u8, 6u8, 1.0), ui.Color.srgb(16u8, 1u8, 2u8, 1.0))
+    grad_rect_v(mut stage, 0.0, floor_y + 34.0, W_PT, H_PT - floor_y - 34.0, ui.Color.srgb(16u8, 1u8, 2u8, 1.0), ui.Color.srgb(4u8, 0u8, 0u8, 1.0))
+    radial_glow(mut stage, 280.0, floor_y + 12.0, 330.0, 30.0, PINK, 0.14, 4u64, 36u64)
+    grad_rect_h(mut stage, 0.0, floor_y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.0), ink_alpha(RED_HOT, 0.44))
+    grad_rect_h(mut stage, W_PT * 0.5, floor_y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.44), ink_alpha(RED_HOT, 0.0))
+    // Out-of-focus foreground light pools: shallow depth of field close to the lens.
+    radial_glow(mut stage, 38.0 - 10.0 * push, 524.0 + 6.0 * push, 120.0 + 14.0 * push, 60.0 + 8.0 * push, PINK, 0.10, 3u64, 28u64)
+    radial_glow(mut stage, 920.0 + 8.0 * push, 500.0 - 6.0 * push, 130.0 + 16.0 * push, 66.0 + 8.0 * push, DEEP_RED, 0.42, 3u64, 28u64)
+
+    // The counter falls from the Node.js bridge figure to the blood-mail figure in ten discrete
+    // ticks (~5.7 per second, under the WCAG 2.3.1 flash limit), while the CPU trace and glow
+    // drain continuously.
+    let fall_t = bloodshot.ramp(t_ns, T_CPU_FALL_START_NS, T_CPU_FALL_END_NS - T_CPU_FALL_START_NS)
+    let fall_len = T_CPU_FALL_END_NS - T_CPU_FALL_START_NS
+    let step_i: u64 = if t_ns >= T_CPU_FALL_END_NS { CPU_FALL_STEPS } else { (fall_t * CPU_FALL_STEPS.to_f32()).to_u64() }
+    let step_eased = bloodshot.ease_at(bloodshot.Ease.QuadOut, step_i.to_f32() / CPU_FALL_STEPS.to_f32())
+    let cpu = NUM_NODE_CPU_MS + (NUM_BLOOD_CPU_MS - NUM_NODE_CPU_MS) * step_eased
+    let smooth = bloodshot.ease_at(bloodshot.Ease.QuadOut, fall_t)
+    let cpu_bar = NUM_NODE_CPU_MS + (NUM_BLOOD_CPU_MS - NUM_NODE_CPU_MS) * smooth
+    let step_pulse: f32 = if t_ns >= T_CPU_FALL_START_NS && t_ns < T_CPU_FALL_END_NS {
+        let step_start = T_CPU_FALL_START_NS + step_i * (fall_len / CPU_FALL_STEPS)
+        bloodshot.flash(t_ns, step_start, bloodshot.ms(140u64))
+    } else { 0.0 }
+    let hit = bloodshot.flash(t_ns, T_CPU_FALL_END_NS, bloodshot.ms(460u64))
+
+    // Owner label crossfades from Node.js bridge (grey) to blood-mail (pink).
+    let old_a = 1.0 - bloodshot.ease_at(bloodshot.Ease.QuadOut, bloodshot.ramp(t_ns, T_CPU_LABEL_SWAP_NS, bloodshot.ms(220u64)))
+    let new_a = bloodshot.ease_at(bloodshot.Ease.QuadOut, bloodshot.ramp(t_ns, T_CPU_LABEL_SWAP_NS + bloodshot.ms(110u64), bloodshot.ms(240u64)))
+    let label_y = 90.0
+    if old_a > 0.004 {
+        text_exact(
+            mut v, mut stage, "s4_label_node", COPY_NODE_BRIDGE, MARGIN_X + 2.0, label_y, LABEL_SIZE_CPU, FACE_NOTE,
+            mono_width(COPY_NODE_BRIDGE, LABEL_SIZE_CPU), ink_alpha(GREY_LINE, old_a), 0.0, 0u64,
+        )
+    }
+    if new_a > 0.004 {
+        text_exact(
+            mut v, mut stage, "s4_label_blood", COPY_BLOOD_LABEL, MARGIN_X + 2.0, label_y, LABEL_SIZE_CPU, FACE_NOTE,
+            mono_width(COPY_BLOOD_LABEL, LABEL_SIZE_CPU), ink_alpha(PINK, new_a), 0.0, 0u64,
+        )
+    }
+
+    // Huge falling counter.
+    let count_ink = ink_lerp(OFF_WHITE, PINK, 0.16 * step_pulse + 0.55 * hit)
+    text_exact(
+        mut v, mut stage, "s4_count", fmt_1dp(cpu), MARGIN_X, headline_top(224.0, SIZE_HEADLINE), SIZE_HEADLINE,
+        FACE_HEADLINE, r.w_cpu_max, count_ink, 0.0, 0u64,
+    )
+
+    // CPU trace: the full Node.js bridge figure drains to blood-mail's sliver.
+    let ratio = cpu_bar / NUM_NODE_CPU_MS
+    let fill_w = CPU_BAR_W * ratio
+    grad_rect_h(mut stage, CPU_BAR_X, CPU_BAR_Y, CPU_BAR_W, 2.5, ink_alpha(OFF_WHITE, 0.12), ink_alpha(OFF_WHITE, 0.12))
+    if fill_w > 1.0 {
+        grad_rect_v(mut stage, CPU_BAR_X, CPU_BAR_Y + 4.0, fill_w, 26.0, ink_alpha(PINK, 0.16), ink_alpha(PINK, 0.0))
+        grad_rect_h(mut stage, CPU_BAR_X, CPU_BAR_Y - 0.6, fill_w, 3.7, DEEP_RED, PINK)
+        radial_glow(mut stage, CPU_BAR_X + fill_w, CPU_BAR_Y + 1.2, 34.0, 12.0, PINK, 0.50 + 0.40 * hit, 3u64, 20u64)
+        fill_ellipse(mut stage, CPU_BAR_X + fill_w, CPU_BAR_Y + 1.2, 2.8, 2.8, ink_alpha(OFF_WHITE, 0.95), 16u64)
+    }
+
+    // Caption.
+    note_reveal(
+        mut v, mut stage, "s4_caption", COPY_CPU_CAPTION, MARGIN_X, 42.0, NOTE_SIZE_CPU,
+        mono_width(COPY_CPU_CAPTION, NOTE_SIZE_CPU), ink_alpha(OFF_WHITE, 0.92), T_CUT_CPU_NS, t_ns,
+    )
+
+    // Result headline at 19.3 s.
+    let s18 = wipe_style(MARGIN_X, headline_top(444.0, SIZE_HEADLINE), r.w_18x_cpu, SIZE_HEADLINE, PINK, cue_lead(T_18X_CPU_NS))
+    headline_wipe(mut v, mut stage, "s4_18x", COPY_18X_LESS_CPU, s18, t_ns)
+}
+
+// ── Shot 5: 21.5-27.0 s — wax seal lands left of centre, title lockup holds ──────────────────
+
+priv fn draw_shot_seal(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, r: FilmRig, t_ns: u64) {
+    let shot_ns = DURATION_NS - T_CUT_SEAL_NS
+    let u = bloodshot.ramp(t_ns, T_CUT_SEAL_NS, shot_ns)
+    let z = 1.0 + 0.030 * bloodshot.ease_at(bloodshot.Ease.QuadOut, u)
+    let push = Push { cx: 480.0, cy: 300.0, z }
+
+    // Soft studio light.
+    radial_glow(mut stage, 480.0, 296.0, 430.0, 230.0, DEEP_RED, 0.36, 5u64, 40u64)
+    radial_glow(mut stage, 140.0, 44.0, 300.0, 160.0, ui.Color.srgb(114u8, 74u8, 80u8, 1.0), 0.08, 4u64, 36u64)
+
+    // Glossy floor.
+    grad_rect_v(mut stage, 0.0, FLOOR5_Y, W_PT, 34.0, ui.Color.srgb(42u8, 4u8, 6u8, 1.0), ui.Color.srgb(16u8, 1u8, 2u8, 1.0))
+    grad_rect_v(mut stage, 0.0, FLOOR5_Y + 34.0, W_PT, H_PT - FLOOR5_Y - 34.0, ui.Color.srgb(16u8, 1u8, 2u8, 1.0), ui.Color.srgb(4u8, 0u8, 0u8, 1.0))
+    radial_glow(mut stage, SEAL_CX, FLOOR5_Y + 12.0, 230.0, 28.0, PINK, 0.13, 4u64, 36u64)
+    grad_rect_h(mut stage, 0.0, FLOOR5_Y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.0), ink_alpha(RED_HOT, 0.42))
+    grad_rect_h(mut stage, W_PT * 0.5, FLOOR5_Y - 0.5, W_PT * 0.5, 1.2, ink_alpha(RED_HOT, 0.42), ink_alpha(RED_HOT, 0.0))
+
+    // The seal descends and stamps on 22.5 s.
+    let drop = bloodshot.ramp(t_ns, T_CUT_SEAL_NS, T_BLOOD_MAIL_NS - T_CUT_SEAL_NS)
+    let fall = drop * drop
+    let landed = t_ns >= T_BLOOD_MAIL_NS
+    let press = bloodshot.flash(t_ns, T_BLOOD_MAIL_NS, bloodshot.ms(300u64))
+    let ty: f32 = if landed { 0.0 } else { -96.0 * (1.0 - fall) }
+    let sx: f32 = if landed { 1.0 + 0.05 * press } else { 1.30 - 0.30 * fall }
+    let sy: f32 = if landed { 1.0 - 0.055 * press } else { 1.30 - 0.30 * fall }
+    let rot: f32 = if landed { 0.0 } else { -9.0 * (1.0 - fall) }
+    let op = bloodshot.ramp(t_ns, T_CUT_SEAL_NS, bloodshot.ms(240u64))
+    let blur_px: f32 = if landed { 0.0 } else { 12.0 * (1.0 - fall) }
+    let seal_x = push_x(push, SEAL_CX)
+    let seal_y = push_y(push, SEAL_CY)
+    let seal_r = SEAL_R * z
+
+    // Impact ring and pool light on the floor under the seal.
+    let ring_u = bloodshot.ramp(t_ns, T_BLOOD_MAIL_NS, bloodshot.ms(700u64))
+    if landed && ring_u < 1.0 {
+        let rr = 70.0 + 190.0 * ring_u
+        ellipse_ring(mut stage, seal_x, FLOOR5_Y + 8.0, rr, rr * 0.22, 2.2, ink_alpha(PINK, 0.6 * (1.0 - ring_u) * (1.0 - ring_u)), 48u64)
+    }
+    radial_glow(mut stage, seal_x, FLOOR5_Y + 10.0, 190.0, 26.0, PINK, 0.12 + 0.34 * press, 4u64, 32u64)
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        anchor_x: seal_x, anchor_y: seal_y, sx, sy, rotate_deg: rot, ty, opacity: op, blur_px
+    })
+    draw_wax_seal(mut stage, seal_x, seal_y, seal_r, press, press)
+    stage.layer_end(v)
+
+    // Title lockup to the right of the seal.
+    let title_style = wipe_style(SEAL_TEXT_X, headline_top(212.0, SIZE_BLOOD_MAIL), r.w_blood_mail, SIZE_BLOOD_MAIL, OFF_WHITE, T_BLOOD_MAIL_NS)
+    headline_wipe(mut v, mut stage, "s5_title", COPY_BLOOD_MAIL, title_style, t_ns)
+    let rule_u = bloodshot.ease_at(bloodshot.Ease.ExpoOut, bloodshot.ramp(t_ns, T_IMAP_NS, bloodshot.ms(380u64)))
+    if rule_u > 0.004 {
+        rect(mut stage, SEAL_TEXT_X + 2.0, 284.0, 56.0 * rule_u, 2.4, ink_alpha(PINK, 0.95))
+    }
+    note_reveal(
+        mut v, mut stage, "s5_tagline", COPY_IMAP, SEAL_TEXT_X + 2.0, 298.0, SIZE_TAGLINE,
+        mono_width(COPY_IMAP, SIZE_TAGLINE), ink_alpha(OFF_WHITE, 0.95), T_IMAP_NS, t_ns,
+    )
+    note_reveal(
+        mut v, mut stage, "s5_open", COPY_OPEN_SOURCE, SEAL_TEXT_X + 2.0, 338.0, SIZE_TAGLINE,
+        mono_width(COPY_OPEN_SOURCE, SIZE_TAGLINE), ink_alpha(OFF_WHITE, 0.82), T_OPEN_SOURCE_NS, t_ns,
+    )
+}
+
+// ── Painter ──────────────────────────────────────────────────────────────────────────────────
+
+impl bloodshot.Painter for FilmRig {
+    fn draw(r: FilmRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t_ns = sample.t_ns
+        let root_st = v.style(ui.Style { bg: .Some(VOID) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 0.68
+                bloom_radius_px: 28.0
+                bloom_intensity: 0.10
+                halation_intensity: 0.09
+                ca_px: 0.5
+                vignette: 0.24
+                grain: 0.014
+                grain_seed: 7u32
+                ambient_strength: 0.0
+            })
+            if t_ns < T_CUT_MEMORY_NS {
+                draw_shot_envelope(mut v, mut stage, r, t_ns)
+            } else if t_ns < T_CUT_EMAILS_NS {
+                draw_shot_memory(mut v, mut stage, r, t_ns)
+            } else if t_ns < T_CUT_CPU_NS {
+                draw_shot_emails(mut v, mut stage, r, t_ns)
+            } else if t_ns < T_CUT_SEAL_NS {
+                draw_shot_cpu(mut v, mut stage, r, t_ns)
+            } else {
+                draw_shot_seal(mut v, mut stage, r, t_ns)
+            }
+        }
+    }
+}

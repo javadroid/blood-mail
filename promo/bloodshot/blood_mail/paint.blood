@@ -1,0 +1,373 @@
+/// Low-level vector painters and kinetic-type helpers for the blood-mail launch film.
+/// Every shape is emitted as linear-light triangles so painter's order is exact on every backend,
+/// and every headline is a pre-comp layer that wipes left to right while its tilt settles.
+namespace bloodshot.blood_mail
+
+priv fn ink_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a: ui.clamp01(a) }
+}
+
+priv fn ink_lerp(a: ui.Color, b: ui.Color, u: f32) -> ui.Color {
+    let k = ui.clamp01(u)
+    ui.Color {
+        r: a.r + (b.r - a.r) * k
+        g: a.g + (b.g - a.g) * k
+        b: a.b + (b.b - a.b) * k
+        a: a.a + (b.a - a.a) * k
+    }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt { x, y }
+}
+
+/// Two-stop vertical gradient rectangle (two triangles).
+priv fn grad_rect_v(mut stage: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, top: ui.Color, bottom: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    stage.fill_quad_gradient(
+        pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h),
+        top, top, bottom, bottom, 1.0,
+    )
+}
+
+/// Two-stop horizontal gradient rectangle (two triangles).
+priv fn grad_rect_h(mut stage: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, left: ui.Color, right: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    stage.fill_quad_gradient(
+        pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h),
+        left, right, right, left, 1.0,
+    )
+}
+
+/// Flat filled rectangle.
+priv fn rect(mut stage: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 || ink.a <= 0.002 { return }
+    stage.fill_polygon([pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)], ink, 1.0)
+}
+
+/// Rotated point about (cx, cy).
+priv fn rotated(cx: f32, cy: f32, lx: f32, ly: f32, c: f32, s: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt { x: cx + lx * c - ly * s, y: cy + lx * s + ly * c }
+}
+
+/// Outline of a rounded rectangle centred on (cx, cy), rotated clockwise by `deg`.
+priv fn rrect_outline(cx: f32, cy: f32, w: f32, h: f32, r: f32, deg: f32, segs: u64) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = []
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let rr = std.num.min<f32>(std.num.max<f32>(r, 0.0), std.num.min<f32>(hw, hh))
+    let rad = deg * (std.f32.PI / 180.0)
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    if rr <= 0.05 {
+        out.push(rotated(cx, cy, -hw, -hh, c, s))
+        out.push(rotated(cx, cy, hw, -hh, c, s))
+        out.push(rotated(cx, cy, hw, hh, c, s))
+        out.push(rotated(cx, cy, -hw, hh, c, s))
+        return out
+    }
+    let n = if segs < 1u64 { 1u64 } else { segs }
+    for k in 0..=n {
+        let a = -std.f32.PI * 0.5 + (std.f32.PI * 0.5) * k.to_f32() / n.to_f32()
+        out.push(rotated(cx, cy, hw - rr + std.f32.cos(a) * rr, -hh + rr + std.f32.sin(a) * rr, c, s))
+    }
+    for k in 0..=n {
+        let a = (std.f32.PI * 0.5) * k.to_f32() / n.to_f32()
+        out.push(rotated(cx, cy, hw - rr + std.f32.cos(a) * rr, hh - rr + std.f32.sin(a) * rr, c, s))
+    }
+    for k in 0..=n {
+        let a = std.f32.PI * 0.5 + (std.f32.PI * 0.5) * k.to_f32() / n.to_f32()
+        out.push(rotated(cx, cy, -hw + rr + std.f32.cos(a) * rr, hh - rr + std.f32.sin(a) * rr, c, s))
+    }
+    for k in 0..=n {
+        let a = std.f32.PI + (std.f32.PI * 0.5) * k.to_f32() / n.to_f32()
+        out.push(rotated(cx, cy, -hw + rr + std.f32.cos(a) * rr, -hh + rr + std.f32.sin(a) * rr, c, s))
+    }
+    out
+}
+
+/// Flat rounded rectangle filled as a triangle fan.
+priv fn fill_rrect(mut stage: bloodshot.Stage, cx: f32, cy: f32, w: f32, h: f32, r: f32, ink: ui.Color, deg: f32) {
+    if w <= 0.0 || h <= 0.0 || ink.a <= 0.002 { return }
+    let pts = rrect_outline(cx, cy, w, h, r, deg, 4u64)
+    stage.fill_polygon(pts.view_of(), ink, 1.0)
+}
+
+/// Flat ellipse filled as a triangle fan.
+priv fn fill_ellipse(mut stage: bloodshot.Stage, cx: f32, cy: f32, rx: f32, ry: f32, ink: ui.Color, segs: u64) {
+    if rx <= 0.05 || ry <= 0.05 || ink.a <= 0.002 { return }
+    let n = if segs < 3u64 { 3u64 } else { segs }
+    let pts: Vec<ui.canvas.Pt> = []
+    for k in 0..n {
+        let a = std.f32.TAU * k.to_f32() / n.to_f32()
+        pts.push(pt(cx + std.f32.cos(a) * rx, cy + std.f32.sin(a) * ry))
+    }
+    stage.fill_polygon(pts.view_of(), ink, 1.0)
+}
+
+/// Rotated flat rectangle (centre, size, clockwise degrees).
+priv fn fill_rrect_deg(mut stage: bloodshot.Stage, cx: f32, cy: f32, w: f32, h: f32, deg: f32, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 || ink.a <= 0.002 { return }
+    let rad = deg * (std.f32.PI / 180.0)
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    let hw = w * 0.5
+    let hh = h * 0.5
+    stage.fill_polygon([
+        rotated(cx, cy, -hw, -hh, c, s),
+        rotated(cx, cy, hw, -hh, c, s),
+        rotated(cx, cy, hw, hh, c, s),
+        rotated(cx, cy, -hw, hh, c, s),
+    ], ink, 1.0)
+}
+
+/// Rotated flat rectangle with a two-stop gradient along its local long axis (a→b corners).
+priv fn grad_line(mut stage: bloodshot.Stage, ax: f32, ay: f32, bx: f32, by: f32, width: f32, ink: ui.Color) {
+    if width <= 0.0 || ink.a <= 0.002 { return }
+    let dx = bx - ax
+    let dy = by - ay
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 0.0001 { return }
+    let nx = (0.0 - dy) / len * width * 0.5
+    let ny = dx / len * width * 0.5
+    stage.fill_polygon([
+        pt(ax + nx, ay + ny), pt(bx + nx, by + ny), pt(bx - nx, by - ny), pt(ax - nx, ay - ny),
+    ], ink, 1.0)
+}
+
+/// Tapered spike from (bx, by) to (tx, ty) with base half-width `bw` and tip half-width `tw`,
+/// interpolating `base_ink` -> `tip_ink` along its length.
+priv fn spike_gradient(
+    mut stage: bloodshot.Stage, bx: f32, by: f32, tx: f32, ty: f32,
+    bw: f32, tw: f32, base_ink: ui.Color, tip_ink: ui.Color,
+) {
+    let dx = tx - bx
+    let dy = ty - by
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 0.05 { return }
+    let nx = (0.0 - dy) / len
+    let ny = dx / len
+    let b0 = pt(bx + nx * bw, by + ny * bw)
+    let b1 = pt(bx - nx * bw, by - ny * bw)
+    let t1 = pt(tx - nx * tw, ty - ny * tw)
+    let t0 = pt(tx + nx * tw, ty + ny * tw)
+    stage.fill_quad_gradient(b0, b1, t1, t0, base_ink, base_ink, tip_ink, tip_ink, 1.0)
+}
+
+/// Soft radial glow made of concentric triangle rings; `falloff` is (1 - u^2)^2.
+priv fn radial_glow(
+    mut stage: bloodshot.Stage, cx: f32, cy: f32, rx: f32, ry: f32,
+    ink: ui.Color, peak: f32, rings: u64, segs: u64,
+) {
+    if peak <= 0.002 || rx <= 0.5 || ry <= 0.5 { return }
+    let rn = if rings < 1u64 { 1u64 } else { rings }
+    let sn = if segs < 3u64 { 3u64 } else { segs }
+    for k in 0..rn {
+        let r0 = k.to_f32() / rn.to_f32()
+        let r1 = (k + 1u64).to_f32() / rn.to_f32()
+        let f0 = 1.0 - r0 * r0
+        let f1 = 1.0 - r1 * r1
+        let a0 = peak * f0 * f0
+        let a1 = peak * f1 * f1
+        let c0 = ink_alpha(ink, a0)
+        let c1 = ink_alpha(ink, a1)
+        for s in 0..sn {
+            let th0 = std.f32.TAU * s.to_f32() / sn.to_f32()
+            let th1 = std.f32.TAU * (s + 1u64).to_f32() / sn.to_f32()
+            if k == 0u64 {
+                stage.fill_polygon([
+                    pt(cx, cy),
+                    pt(cx + std.f32.cos(th1) * rx * r1, cy + std.f32.sin(th1) * ry * r1),
+                    pt(cx + std.f32.cos(th0) * rx * r1, cy + std.f32.sin(th0) * ry * r1),
+                ], c0, 1.0)
+            } else {
+                let p0 = pt(cx + std.f32.cos(th0) * rx * r0, cy + std.f32.sin(th0) * ry * r0)
+                let p1 = pt(cx + std.f32.cos(th1) * rx * r0, cy + std.f32.sin(th1) * ry * r0)
+                let p2 = pt(cx + std.f32.cos(th1) * rx * r1, cy + std.f32.sin(th1) * ry * r1)
+                let p3 = pt(cx + std.f32.cos(th0) * rx * r1, cy + std.f32.sin(th0) * ry * r1)
+                stage.fill_quad_gradient(p0, p1, p2, p3, c0, c0, c1, c1, 1.0)
+            }
+        }
+    }
+}
+
+/// Thin elliptical ring (ripple) made of quads around the ellipse.
+priv fn ellipse_ring(
+    mut stage: bloodshot.Stage, cx: f32, cy: f32, rx: f32, ry: f32,
+    thick: f32, ink: ui.Color, segs: u64,
+) {
+    if rx <= 0.1 || ry <= 0.05 || thick <= 0.01 || ink.a <= 0.002 { return }
+    let sn = if segs < 8u64 { 8u64 } else { segs }
+    let half = thick * 0.5
+    for s in 0..sn {
+        let th0 = std.f32.TAU * s.to_f32() / sn.to_f32()
+        let th1 = std.f32.TAU * (s + 1u64).to_f32() / sn.to_f32()
+        let c0 = std.f32.cos(th0)
+        let s0 = std.f32.sin(th0)
+        let c1 = std.f32.cos(th1)
+        let s1 = std.f32.sin(th1)
+        stage.fill_polygon([
+            pt(cx + c0 * (rx - half), cy + s0 * (ry - half * 0.35)),
+            pt(cx + c1 * (rx - half), cy + s1 * (ry - half * 0.35)),
+            pt(cx + c1 * (rx + half), cy + s1 * (ry + half * 0.35)),
+            pt(cx + c0 * (rx + half), cy + s0 * (ry + half * 0.35)),
+        ], ink, 1.0)
+    }
+}
+
+/// Draws one line of text in an exact-width box (`width` measured once with `exact_advance`),
+/// optionally gliding sub-pixel (`loose > 0`) and clipped to a mask node (`mask_bits != 0`).
+priv fn text_exact(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    text: str,
+    x: f32,
+    y: f32,
+    size: f32,
+    face: u8,
+    width: f32,
+    ink: ui.Color,
+    loose: f32,
+    mask_bits: u64,
+) {
+    if text.len == 0 || ink.a <= 0.004 || size <= 0.0 { return }
+    let w = width + 4.0
+    let lh = bloodshot.line_height(size)
+    let g = stage.place_at(mut v, key, x, y, w, lh)
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink) })
+    v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, txt_st)
+    if loose > 0.0 { stage.glide_last_at(v, loose) }
+    if mask_bits != 0 { stage.mask_last(v, mask_bits) }
+    v.end(move g)
+}
+
+/// Left-to-right wipe style for a display headline.
+@derive(Copy)
+priv struct WipeStyle {
+    x: f32
+    y: f32
+    w: f32
+    size: f32
+    face: u8
+    ink: ui.Color
+    start_ns: u64
+    dur_ns: u64
+    settle_ns: u64
+    tilt_deg: f32
+    exit_ns: u64
+    exit_dur_ns: u64
+}
+
+priv fn wipe_style(x: f32, y: f32, w: f32, size: f32, ink: ui.Color, start_ns: u64) -> WipeStyle {
+    WipeStyle {
+        x, y, w, size, face: FACE_HEADLINE, ink, start_ns
+        dur_ns: WIPE_NS, settle_ns: WIPE_SETTLE_NS, tilt_deg: WIPE_TILT_DEG
+        exit_ns: 0u64, exit_dur_ns: 240_000_000u64
+    }
+}
+
+/// In-shot copy cues start slightly ahead of the named second so the wipe is already arriving
+/// when the cue lands.
+priv fn cue_lead(cue_ns: u64) -> u64 {
+    if cue_ns > WIPE_LEAD_NS { cue_ns - WIPE_LEAD_NS } else { 0u64 }
+}
+
+/// Vertical top of a headline's line box so its capitals sit centred on `cap_center_y`.
+priv fn headline_top(cap_center_y: f32, size: f32) -> f32 {
+    cap_center_y - size * CAP_MID_RATIO
+}
+
+/// Wipes a display headline in left to right while its slight tilt settles level.
+/// The mask, the tilt and the fade all live inside one pre-comp layer.
+priv fn headline_wipe(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    text: str,
+    s: WipeStyle,
+    t_ns: u64,
+) {
+    let raw_wipe = bloodshot.ramp(t_ns, s.start_ns, s.dur_ns)
+    let wipe = bloodshot.ease_at(bloodshot.Ease.snap(), raw_wipe)
+    let settle = bloodshot.ease_at(bloodshot.Ease.ExpoOut, bloodshot.ramp(t_ns, s.start_ns, s.settle_ns))
+    let vis = bloodshot.ramp(t_ns, s.start_ns, bloodshot.ms(60u64))
+    let exit_a: f32 = if s.exit_ns > 0u64 {
+        1.0 - bloodshot.ease_at(bloodshot.Ease.QuadOut, bloodshot.ramp(t_ns, s.exit_ns, s.exit_dur_ns))
+    } else { 1.0 }
+    let a = vis * exit_a
+    if a <= 0.002 || wipe <= 0.002 { return }
+    let mask_w = s.w * wipe + 6.0
+    let mask_h = bloodshot.line_height(s.size) + 6.0
+    let mask_bits = bloodshot.draw_panel_spec(
+        mut v, "${key}_mask", ui.Rect.new(s.x - 2.0, s.y - 3.0, mask_w, mask_h), bloodshot.PanelSpec {},
+    )
+    let tilt = s.tilt_deg * (1.0 - settle)
+    let tx = -10.0 * (1.0 - settle)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        anchor_x: s.x
+        anchor_y: s.y + s.size * CAP_MID_RATIO
+        rotate_deg: tilt
+        tx
+        opacity: a
+    })
+    text_exact(mut v, mut stage, key, text, s.x, s.y, s.size, s.face, s.w, s.ink, 0.0, mask_bits)
+    stage.layer_end(v)
+}
+
+/// Small monospace note that rises a few points while fading in at `at_ns`.
+priv fn note_reveal(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    text: str,
+    x: f32,
+    y: f32,
+    size: f32,
+    width: f32,
+    ink: ui.Color,
+    at_ns: u64,
+    t_ns: u64,
+) {
+    let a = bloodshot.ease_at(bloodshot.Ease.CubicOut, bloodshot.ramp(t_ns, at_ns, bloodshot.ms(280u64)))
+    if a <= 0.004 { return }
+    let rise = 7.0 * (1.0 - a)
+    text_exact(mut v, mut stage, key, text, x, y + rise, size, FACE_NOTE, width, ink_alpha(ink, ink.a * a), 0.0, 0u64)
+}
+
+/// Advance width of a line set in IBM Plex Mono (0.6 em per glyph).
+priv fn mono_width(text: str, size: f32) -> f32 {
+    bloodshot.utf8_codepoint_count(text).to_f32() * 0.6 * size
+}
+
+/// Slow camera push: scales imagery about a focus point while typography stays pinned.
+@derive(Copy)
+priv struct Push {
+    cx: f32
+    cy: f32
+    z: f32
+}
+
+priv fn push_x(p: Push, x: f32) -> f32 {
+    p.cx + (x - p.cx) * p.z
+}
+
+priv fn push_y(p: Push, y: f32) -> f32 {
+    p.cy + (y - p.cy) * p.z
+}
+
+priv fn two_digits(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+/// Formats a number with two decimals (rounded to nearest).
+priv fn fmt_2dp(value: f32) -> str {
+    let cents = (value * 100.0 + 0.5).to_u64()
+    "${cents / 100u64}.${two_digits(cents % 100u64)}"
+}
+
+/// Formats a number with one decimal (rounded to nearest).
+priv fn fmt_1dp(value: f32) -> str {
+    let tenths = (value * 10.0 + 0.5).to_u64()
+    "${tenths / 10u64}.${tenths % 10u64}"
+}

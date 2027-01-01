@@ -1,0 +1,232 @@
+/// blood-mail launch film: email in blood, zero Node.js.
+/// 27 s, 1920x1080 at 60 fps, 960x540 logical points. Five hard-cut shots.
+namespace bloodshot.blood_mail
+
+// ── Copy (every word and number that appears on screen) ──────────────────────────────────────
+priv const COPY_EMAIL_IN_BLOOD: str = "EMAIL IN BLOOD"
+priv const COPY_ZERO_NODE: str = "ZERO NODE.JS"
+priv const COPY_MEMORY: str = "MEMORY"
+priv const COPY_6X_LESS: str = "6.2X LESS"
+priv const COPY_BLOOD_MAIL: str = "BLOOD-MAIL"
+priv const COPY_BLOOD_LABEL: str = "blood-mail"
+priv const COPY_NODE_BRIDGE: str = "Node.js bridge"
+priv const COPY_MEMORY_NOTE: str = "Fetch-all inbox, one server, working set. Measured on Windows."
+priv const COPY_UP_TO_8_EMAILS: str = "UP TO 8 EMAILS"
+priv const COPY_1_ROUND_TRIP: str = "1 ROUND TRIP"
+priv const COPY_CPU_CAPTION: str = "ms of CPU to catch incoming mail, vs Node.js bridge"
+priv const COPY_18X_LESS_CPU: str = "18X LESS CPU"
+priv const COPY_IMAP: str = "IMAP, SMTP and MIME for Blood apps."
+priv const COPY_OPEN_SOURCE: str = "Open source. Made in Blood."
+priv const COPY_UNIT_MB: str = "MB"
+priv const COPY_COUNTER_ZERO_MB: str = "00.00 MB"
+priv const COPY_CPU_MAX: str = "281.1"
+priv const CPU_WIDTH_PROBES: [str; 6] = ["280.8", "199.9", "100.0", "271.8", "15.6", "19.9"]
+
+// ── Measured numbers ─────────────────────────────────────────────────────────────────────────
+priv const NUM_BLOOD_MEM_MB: f32 = 7.27
+priv const NUM_NODE_MEM_MB: f32 = 45.04
+priv const NUM_NODE_CPU_MS: f32 = 281.1
+priv const NUM_BLOOD_CPU_MS: f32 = 15.6
+priv const NUM_EMAILS_PER_TRIP: u64 = 8u64
+
+// ── Film timing (nanoseconds) ────────────────────────────────────────────────────────────────
+priv const DURATION_NS: u64 = 27_000_000_000u64
+priv const T_FALL_START_NS: u64 = 550_000_000u64
+priv const T_IMPACT_NS: u64 = 1_500_000_000u64
+priv const T_EMAIL_IN_BLOOD_NS: u64 = 2_000_000_000u64
+priv const T_ZERO_NODE_NS: u64 = 2_500_000_000u64
+priv const T_CUT_MEMORY_NS: u64 = 4_000_000_000u64
+priv const T_MEMORY_LABELS_NS: u64 = 4_300_000_000u64
+priv const T_MEMORY_OUT_NS: u64 = 4_680_000_000u64
+priv const T_MEMORY_COUNTERS_NS: u64 = 4_900_000_000u64
+priv const T_MEMORY_FILL_NS: u64 = 5_100_000_000u64
+priv const T_MEMORY_FULL_NS: u64 = 8_700_000_000u64
+priv const T_6X_LESS_NS: u64 = 9_000_000_000u64
+priv const T_MEMORY_RESULT_NS: u64 = 9_080_000_000u64
+priv const T_MEMORY_NOTE_NS: u64 = 9_200_000_000u64
+priv const T_CUT_EMAILS_NS: u64 = 11_500_000_000u64
+priv const T_PULSE_NS: u64 = 13_000_000_000u64
+priv const T_CUT_CPU_NS: u64 = 17_000_000_000u64
+priv const T_18X_CPU_NS: u64 = 19_300_000_000u64
+priv const T_CUT_SEAL_NS: u64 = 21_500_000_000u64
+priv const T_BLOOD_MAIL_NS: u64 = 22_500_000_000u64
+priv const T_IMAP_NS: u64 = 23_000_000_000u64
+priv const T_OPEN_SOURCE_NS: u64 = 23_500_000_000u64
+
+// ── Palette ──────────────────────────────────────────────────────────────────────────────────
+priv const VOID: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+priv const DEEP_RED: ui.Color = ui.Color.srgb(123u8, 6u8, 10u8, 1.0)
+priv const PINK: ui.Color = ui.Color.srgb(255u8, 74u8, 102u8, 1.0)
+priv const OFF_WHITE: ui.Color = ui.Color.srgb(242u8, 242u8, 242u8, 1.0)
+priv const GREY: ui.Color = ui.Color.srgb(132u8, 132u8, 140u8, 1.0)
+priv const GREY_LINE: ui.Color = ui.Color.srgb(176u8, 176u8, 184u8, 1.0)
+priv const GREY_LIGHT: ui.Color = ui.Color.srgb(228u8, 228u8, 232u8, 1.0)
+priv const RED_EDGE: ui.Color = ui.Color.srgb(190u8, 20u8, 32u8, 1.0)
+priv const RED_HOT: ui.Color = ui.Color.srgb(255u8, 96u8, 112u8, 1.0)
+priv const ENV_FOLD: ui.Color = ui.Color.srgb(222u8, 222u8, 226u8, 1.0)
+priv const ENV_EDGE: ui.Color = ui.Color.srgb(168u8, 168u8, 176u8, 1.0)
+
+// ── Type and layout ─────────────────────────────────────────────────────────────────────────
+priv const FONT_HEADLINE: str = "assets/fonts/anton.ttf"
+priv const FONT_NOTE: str = "assets/fonts/ibm-plex-mono-400.ttf"
+priv const FACE_HEADLINE: u8 = 16u8
+priv const FACE_NOTE: u8 = 17u8
+priv const CAP_MID_RATIO: f32 = 0.60928
+priv const W_PT: f32 = 960.0
+priv const H_PT: f32 = 540.0
+priv const MARGIN_X: f32 = 64.0
+priv const WIPE_NS: u64 = 420_000_000u64
+priv const WIPE_SETTLE_NS: u64 = 700_000_000u64
+priv const WIPE_TILT_DEG: f32 = -2.0
+// In-shot copy cues start this far ahead of the named second so the wipe is visibly arriving on it.
+priv const WIPE_LEAD_NS: u64 = 80_000_000u64
+priv const AUDIO_PATH: str = "target/blood_mail.wav"
+
+// Headlines: 140 pt is the largest Anton size the Windows glyph rasterizer keeps whole
+// (glyph ink 245 px at 2x, under the 256 px raster cap).
+priv const SIZE_HEADLINE: f32 = 140.0
+
+// Shot 1: envelope into red liquid.
+priv const LIQUID_Y: f32 = 396.0
+priv const IMPACT_X: f32 = 660.0
+priv const ENV_W: f32 = 104.0
+priv const ENV_H: f32 = 68.0
+priv const ENV_START_Y: f32 = -60.0
+priv const ENV_LAND_Y: f32 = 362.0
+
+// Shot 2: memory tubes.
+priv const TUBE_TOP: f32 = 196.0
+priv const TUBE_BASE: f32 = 448.0
+priv const TUBE_W: f32 = 56.0
+priv const TUBE_RED_X: f32 = 704.0
+priv const TUBE_GREY_X: f32 = 852.0
+priv const NOTE_SIZE_MEMORY: f32 = 18.0
+priv const NOTE_SIZE_TUBE: f32 = 15.0
+priv const COUNTER_SIZE_TUBE: f32 = 24.0
+
+// Shot 3: wide field of grey envelopes, 8 of which flip red on the pulse.
+priv const EMAIL_COL_X0: f32 = 88.0
+priv const EMAIL_COL_PITCH: f32 = 112.0
+priv const EMAIL_COLS: u64 = 8u64
+priv const EMAIL_ROWS: u64 = 4u64
+priv const EMAIL_RED_ROW: u64 = 2u64
+priv const EMAIL_ROW_Y: [f32; 4] = [330.0, 384.0, 440.0, 498.0]
+priv const EMAIL_ROW_W: [f32; 4] = [68.0, 72.0, 76.0, 80.0]
+priv const EMAIL_ROW_H: [f32; 4] = [44.0, 47.0, 50.0, 52.0]
+priv const EMAIL_ROW_ALPHA: [f32; 4] = [0.48, 0.68, 0.95, 0.70]
+priv const T_PULSE_BUILD_NS: u64 = 12_720_000_000u64
+priv const T_UP_TO_8_NS: u64 = 13_150_000_000u64
+priv const T_1_RTT_NS: u64 = 13_600_000_000u64
+priv const SIZE_SHOT3: f32 = 120.0
+
+// Shot 4: CPU counter falling from Node.js bridge to blood-mail.
+priv const FLOOR4_Y: f32 = 344.0
+priv const T_CPU_FALL_START_NS: u64 = 17_350_000_000u64
+priv const T_CPU_FALL_END_NS: u64 = 19_100_000_000u64
+priv const T_CPU_LABEL_SWAP_NS: u64 = 17_900_000_000u64
+priv const NOTE_SIZE_CPU: f32 = 20.0
+priv const LABEL_SIZE_CPU: f32 = 22.0
+priv const CPU_BAR_X: f32 = 64.0
+priv const CPU_BAR_Y: f32 = 358.0
+priv const CPU_BAR_W: f32 = 832.0
+// Ten steps over 1.75 s: the big digits never flash faster than the WCAG 2.3.1 limit.
+priv const CPU_FALL_STEPS: u64 = 10u64
+
+// Shot 5: wax seal and title lockup.
+priv const FLOOR5_Y: f32 = 380.0
+priv const SEAL_CX: f32 = 196.0
+priv const SEAL_CY: f32 = 262.0
+priv const SEAL_R: f32 = 98.0
+priv const SIZE_BLOOD_MAIL: f32 = 124.0
+priv const SIZE_TAGLINE: f32 = 22.0
+priv const SEAL_TEXT_X: f32 = 336.0
+
+// ── Scene rig: exact headline widths measured once with the text host ─────────────────────────
+@derive(Copy)
+pub struct FilmRig {
+    pub w_email_in_blood: f32
+    pub w_zero_node: f32
+    pub w_memory_big: f32
+    pub w_6x_less: f32
+    pub w_memory_result: f32
+    pub w_up_to_8: f32
+    pub w_round_trip: f32
+    pub w_18x_cpu: f32
+    pub w_blood_mail: f32
+    pub w_cpu_max: f32
+}
+
+/// Widest advance the falling CPU figure can take, so its text box never clips a wider digit.
+priv fn cpu_width_max() -> f32 needs { bloodshot.TextHost } {
+    let w = bloodshot.exact_advance(COPY_CPU_MAX, SIZE_HEADLINE, FACE_HEADLINE)
+    for s in CPU_WIDTH_PROBES {
+        let cw = bloodshot.exact_advance(s, SIZE_HEADLINE, FACE_HEADLINE)
+        if cw > w { w = cw }
+    }
+    w + 2.0
+}
+
+pub fn blood_mail_scene() -> bloodshot.Scene<FilmRig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file(FONT_HEADLINE, FACE_HEADLINE) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, "failed to register '${FONT_HEADLINE}'")
+    }
+    if !bloodshot.register_font_file(FONT_NOTE, FACE_NOTE) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, "failed to register '${FONT_NOTE}'")
+    }
+    let rig = FilmRig {
+        w_email_in_blood: bloodshot.exact_advance(COPY_EMAIL_IN_BLOOD, SIZE_HEADLINE, FACE_HEADLINE)
+        w_zero_node: bloodshot.exact_advance(COPY_ZERO_NODE, SIZE_HEADLINE, FACE_HEADLINE)
+        w_memory_big: bloodshot.exact_advance(COPY_MEMORY, SIZE_HEADLINE, FACE_HEADLINE)
+        w_6x_less: bloodshot.exact_advance(COPY_6X_LESS, SIZE_HEADLINE, FACE_HEADLINE)
+        w_memory_result: bloodshot.exact_advance(COPY_MEMORY, SIZE_HEADLINE, FACE_HEADLINE)
+        w_up_to_8: bloodshot.exact_advance(COPY_UP_TO_8_EMAILS, SIZE_SHOT3, FACE_HEADLINE)
+        w_round_trip: bloodshot.exact_advance(COPY_1_ROUND_TRIP, SIZE_SHOT3, FACE_HEADLINE)
+        w_18x_cpu: bloodshot.exact_advance(COPY_18X_LESS_CPU, SIZE_HEADLINE, FACE_HEADLINE)
+        w_blood_mail: bloodshot.exact_advance(COPY_BLOOD_MAIL, SIZE_BLOOD_MAIL, FACE_HEADLINE)
+        w_cpu_max: cpu_width_max()
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Drop")
+    seq.seek(T_IMPACT_NS)
+    let _ = seq.beat("Impact")
+    seq.seek(T_CUT_MEMORY_NS)
+    let _ = seq.beat("Memory")
+    seq.seek(T_CUT_EMAILS_NS)
+    let _ = seq.beat("Envelopes")
+    seq.seek(T_CUT_CPU_NS)
+    let _ = seq.beat("CPU")
+    seq.seek(T_CUT_SEAL_NS)
+    let _ = seq.beat("Seal")
+    seq.seek(DURATION_NS)
+    let _ = seq.beat("End")
+    let wav = synthesize_soundtrack()?
+    bloodshot.Scene<FilmRig> {
+        title: "blood-mail"
+        duration_ns: DURATION_NS
+        tl: seq.compile_timeline()?
+        // One shutter tap: counters and wipes stay crisp; fast moves carry their own
+        // directional blur inside their layers.
+        spec: bloodshot.CanvasSpec {
+            deep: true
+            shutter_samples: bloodshot.SubSamples(1u8)
+            shutter_deg: bloodshot.ShutterDeg(0u16)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        rig
+        auto_glide: true
+        fonts: [
+            bloodshot.FontSpec { slot: FACE_HEADLINE, spec: FONT_HEADLINE, weight: 0u8 },
+            bloodshot.FontSpec { slot: FACE_NOTE, spec: FONT_NOTE, weight: 0u8 },
+        ]
+        cuts: [T_CUT_MEMORY_NS, T_CUT_EMAILS_NS, T_CUT_CPU_NS, T_CUT_SEAL_NS]
+        audio: [bloodshot.AudioClip.single(wav)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(blood_mail_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("blood-mail: ${e.detail}"); 1u8 }
+        }
+    }
+}

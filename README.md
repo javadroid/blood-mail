@@ -10,7 +10,25 @@ Built on **[blood-tls](https://github.com/javadroid/blood-tls)** (pure-Blood TLS
 
 [![Watch blood-mail promo video](promo/poster.png)](promo/blood-mail-ad.mp4)
 
-> **[Watch `promo/blood-mail-ad.mp4`](promo/blood-mail-ad.mp4)** — pure-Blood email engine showcase.
+> **[Watch `promo/blood-mail-ad.mp4`](promo/blood-mail-ad.mp4)** — pure-Blood email engine showcase (45 s, 1920x1080 @ 30 fps).
+
+---
+
+## Launch Film (Bloodshot)
+
+> **[Watch `promo/blood_mail.mp4`](promo/blood_mail.mp4)** — **blood-mail** launch film: 27 s, 1920x1080 @ 60 fps, H.264 + AAC stereo 48 kHz, built in **Bloodshot** with **Blood 0.0.30**, with an original soundtrack synthesized in Blood. No external images, footage or samples.
+
+| Time | Shot | Copy |
+| ---: | --- | --- |
+| 0.0-4.0 s | A white envelope drops into still red liquid and throws up a crown splash | **EMAIL IN BLOOD** (2.0 s), **ZERO NODE.JS** (2.5 s, pink) |
+| 4.0-11.5 s | Two tall glass tubes, red for blood-mail and grey for Node.js bridge, fill at the same rate and stop at **7.27 MB** and **45.04 MB**; heights are proportional | **MEMORY** (4.0 s, gone by 5.0 s), **6.2X LESS** (pink) / **MEMORY** (white) at 9.0 s; note: *Fetch-all inbox, one server, working set. Measured on Windows.* |
+| 11.5-17.0 s | A wide field of 32 grey envelopes; at 13.0 s one red pulse hits and **8** envelopes flip red together | **UP TO 8 EMAILS** / **1 ROUND TRIP** (pink) |
+| 17.0-21.5 s | Low, close angle: the CPU counter falls from **281.1** to **15.6** and the CPU trace drains | *ms of CPU to catch incoming mail, vs Node.js bridge*; **18X LESS CPU** (19.3 s, pink) |
+| 21.5-27.0 s | A glossy red wax seal stamped with an envelope lands left of centre, then the title holds | **BLOOD-MAIL** (22.5 s), **IMAP, SMTP and MIME for Blood apps.** (23.0 s), **Open source. Made in Blood.** (23.5 s) |
+
+The film shows the figures measured in the tables below: fetch-all inbox working set **7.27 MB vs 45.04 MB** (6.2x less) and CPU to catch incoming mail **15.6 ms vs 281.1 ms** (18x less CPU). Every word and figure on screen is a constant at the top of [`promo/bloodshot/blood_mail/main.blood`](promo/bloodshot/blood_mail/main.blood).
+
+Film source, 1080p stills, build commands and QA output: [`promo/README.md`](promo/README.md).
 
 ---
 
