@@ -4,27 +4,27 @@ namespace blood_mail
 pub const MAX_CACHED_BODIES: u64 = 120u64
 
 pub fn cache_dir(app_dir: str) -> str {
-    if app_dir == "." { ".cache" } else { "${app_dir}\\.cache" }
+    if app_dir == "." { ".cache" } else { "${app_dir}/.cache" }
 }
 
 pub fn bodies_dir(app_dir: str) -> str {
-    "${cache_dir(app_dir)}\\bodies"
+    "${cache_dir(app_dir)}/bodies"
 }
 
 pub fn sounds_dir(app_dir: str) -> str {
-    "${cache_dir(app_dir)}\\sounds"
+    "${cache_dir(app_dir)}/sounds"
 }
 
 pub fn headers_cache_path(app_dir: str, email: str) -> str {
-    "${cache_dir(app_dir)}\\headers_${account_slug(email)}.json"
+    "${cache_dir(app_dir)}/headers_${account_slug(email)}.json"
 }
 
 pub fn body_cache_path(app_dir: str, email: str, folder: str, uid: u64) -> str {
-    "${bodies_dir(app_dir)}\\${account_slug(email)}_${folder_slug(folder)}_${uid}.json"
+    "${bodies_dir(app_dir)}/${account_slug(email)}_${folder_slug(folder)}_${uid}.json"
 }
 
 pub fn drafts_cache_path(app_dir: str, email: str) -> str {
-    "${cache_dir(app_dir)}\\drafts_${account_slug(email)}.json"
+    "${cache_dir(app_dir)}/drafts_${account_slug(email)}.json"
 }
 
 priv fn clone_account(a: AccountConfig) -> AccountConfig {
@@ -51,7 +51,7 @@ pub fn write_atomic_json(app_dir: str, target_path: str, json: str) -> bool need
 }
 
 pub fn load_env_account(app_dir: str) -> Option<AccountConfig> needs { std.sys.Fs } {
-    let p: str = if app_dir == "." { ".env" } else { "${app_dir}\\.env" }
+    let p: str = if app_dir == "." { ".env" } else { "${app_dir}/.env" }
     if !(std.sys.Fs.exists(p) ?? false) { return .None }
     let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
     let raw: str = match raw_opt { .Some(t) => t, .None => return .None }
@@ -84,7 +84,7 @@ pub fn load_env_account(app_dir: str) -> Option<AccountConfig> needs { std.sys.F
 }
 
 pub fn load_saved_accounts(app_dir: str) -> Vec<SavedAccountRecord> needs { std.sys.Fs } {
-    let p: str = "${cache_dir(app_dir)}\\accounts.json"
+    let p: str = "${cache_dir(app_dir)}/accounts.json"
     if !(std.sys.Fs.exists(p) ?? false) { return [] }
     let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
     let raw: str = match raw_opt { .Some(t) => t, .None => return [] }
@@ -95,12 +95,12 @@ pub fn load_saved_accounts(app_dir: str) -> Vec<SavedAccountRecord> needs { std.
 }
 
 pub fn save_saved_accounts(app_dir: str, list: Vec<SavedAccountRecord>) needs { std.sys.Fs } {
-    let p: str = "${cache_dir(app_dir)}\\accounts.json"
+    let p: str = "${cache_dir(app_dir)}/accounts.json"
     let _ = write_atomic_json(app_dir, p, std.json.encode(list))
 }
 
 pub fn load_hidden_accounts(app_dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let p: str = "${cache_dir(app_dir)}\\hidden_accounts.json"
+    let p: str = "${cache_dir(app_dir)}/hidden_accounts.json"
     if !(std.sys.Fs.exists(p) ?? false) { return [] }
     let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
     let raw: str = match raw_opt { .Some(t) => t, .None => return [] }
@@ -111,7 +111,7 @@ pub fn load_hidden_accounts(app_dir: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 pub fn save_hidden_accounts(app_dir: str, list: Vec<str>) needs { std.sys.Fs } {
-    let p: str = "${cache_dir(app_dir)}\\hidden_accounts.json"
+    let p: str = "${cache_dir(app_dir)}/hidden_accounts.json"
     let _ = write_atomic_json(app_dir, p, std.json.encode(list))
 }
 
@@ -199,7 +199,7 @@ pub fn prune_body_cache(app_dir: str) needs { std.sys.Fs } {
     if entries.len() <= MAX_CACHED_BODIES { return }
     let drop_n: u64 = entries.len() - MAX_CACHED_BODIES
     for i in 0..drop_n {
-        let p: str = "${bd}\\${entries[i].name}"
+        let p: str = "${bd}/${entries[i].name}"
         if (try std.sys.Fs.remove(p)) is .Err(_) {
             continue
         }
@@ -207,7 +207,7 @@ pub fn prune_body_cache(app_dir: str) needs { std.sys.Fs } {
 }
 
 pub fn load_notify_prefs(app_dir: str) -> NotifyPrefs needs { std.sys.Fs } {
-    let p: str = "${cache_dir(app_dir)}\\settings.json"
+    let p: str = "${cache_dir(app_dir)}/settings.json"
     if !(std.sys.Fs.exists(p) ?? false) { return NotifyPrefs {} }
     let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
     let raw: str = match raw_opt { .Some(t) => t, .None => return NotifyPrefs {} }
@@ -218,7 +218,7 @@ pub fn load_notify_prefs(app_dir: str) -> NotifyPrefs needs { std.sys.Fs } {
 }
 
 pub fn save_notify_prefs(app_dir: str, prefs: NotifyPrefs) needs { std.sys.Fs } {
-    let p: str = "${cache_dir(app_dir)}\\settings.json"
+    let p: str = "${cache_dir(app_dir)}/settings.json"
     let _ = write_atomic_json(app_dir, p, std.json.encode(prefs))
 }
 
@@ -311,7 +311,7 @@ pub fn ensure_sound_wav(app_dir: str, sound_id: str) -> str needs { std.sys.Fs }
         return ""
     }
     let id: str = account_slug(if sound_id.len() > 0u64 { sound_id } else { "crystal" })
-    let p: str = "${sd}\\${id}_v2.wav"
+    let p: str = "${sd}/${id}_v2.wav"
     if !(std.sys.Fs.exists(p) ?? false) {
         let wav: Vec<u8> = build_wav_bytes(id)
         if (try std.sys.Fs.write(p, wav)) is .Err(_) {

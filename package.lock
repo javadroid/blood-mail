@@ -1,0 +1,36 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blood_tls"
+      url: "https://github.com/javadroid/blood-tls.git"
+      version: "0.1.1"
+      ref: "refs/tags/v0.1.1"
+      commit: "111ad3bcc17f29f9ef4901dfcfbdce45f1af363a"
+      hash: "blake3:e67e24252e843713633867dbf2585a72749da82a0043d79a563edf65369e3739"
+      deps: ["tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Random]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:c13f4fcedee3fb697a130c0b7a02a5f3550895fb3d218006c265e3d5d39fece2"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.io"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:17013d8e5ee9376895bd42ffa3ba16ac0db2ae929e3d25e241ecf2b9fae6ba5e"
+      path: "pkg/tls/io"
+      deps: ["tls"]
+      caps: [.Fs, .Net]
+    }
+  ]
+}

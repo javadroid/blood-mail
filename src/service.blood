@@ -985,7 +985,7 @@ pub fn remove_account(app_dir: str, email: str) -> FlagResponse needs { std.sys.
     if (try std.sys.Fs.list(bd)) is .Ok(entries) {
         for i in 0..entries.len() {
             if entries[i].name.starts_with(prefix) {
-                remove_file_quiet("${bd}\\${entries[i].name}")
+                remove_file_quiet("${bd}/${entries[i].name}")
             }
         }
     }
@@ -1001,7 +1001,7 @@ priv fn run_cmd_quiet(cmd: std.sys.Command) needs { std.sys.Process } {
 pub fn run_watcher_loop(app_dir: str, toast_script_path: str, app_exe_path: str)
     needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, blood_tls.WinSchannel }
 {
-    let hb_path: str = "${cache_dir(app_dir)}\\ui_heartbeat.json"
+    let hb_path: str = "${cache_dir(app_dir)}/ui_heartbeat.json"
     std.time.sleep(std.time.millis(5_000i64))
     loop {
         let prefs: NotifyPrefs = load_notify_prefs(app_dir)

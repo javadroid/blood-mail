@@ -115,7 +115,7 @@ test "build_rfc822_message builds plain and multipart/mixed attachments" {
             .Ok(t) => move t,
             .Err(_) => { assert(false); return },
         }
-        let att_path: str = "${td.path()}\\hello.txt"
+        let att_path: str = "${td.path()}/hello.txt"
         let wrote: bool = (try std.sys.write_text(att_path, "Attachment body")) is .Ok(_)
         assert(wrote)
         let mixed: str = build_rfc822_message(Rfc822Message {
@@ -192,7 +192,7 @@ priv fn run_live_suite(tmp_dir: str, env_src: str) -> std.Result<(), str>
         .Some(t) => t,
         .None => return .Err { error: "Could not read BLOOD_MAIL_LIVE_ENV file" },
     }
-    if (try std.sys.write_text("${tmp_dir}\\.env", env_raw)) is .Err(_) {
+    if (try std.sys.write_text("${tmp_dir}/.env", env_raw)) is .Err(_) {
         return .Err { error: "Could not copy .env into temp dir" }
     }
     let acct: AccountConfig = match load_env_account(tmp_dir) {
