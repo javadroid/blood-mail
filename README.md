@@ -8,9 +8,9 @@ Built on **[blood-tls](https://github.com/javadroid/blood-tls)** (pure-Blood TLS
 
 ## Promo Video
 
-[![Watch blood-mail promo video](promo/poster.png)](promo/blood-mail-ad.mp4)
+[![Watch blood-mail promo video](promo/poster.png)](promo/blood-mail.mp4)
 
-> **[Watch `promo/blood-mail-ad.mp4`](promo/blood-mail-ad.mp4)** — pure-Blood email engine showcase (45 s, 1920x1080 @ 30 fps).
+> **[Watch `promo/blood-mail.mp4`](promo/blood-mail.mp4)** — pure-Blood email engine showcase (45 s, 1920x1080 @ 30 fps).
 
 ---
 
